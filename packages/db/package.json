@@ -21,6 +21,7 @@
     "db:seed": "tsx scripts/seed.ts",
     "db:lint-rls": "tsx scripts/lint-rls.ts",
     "db:parity": "tsx scripts/parity.ts",
+    "db:parity:local": "tsx scripts/parity-local.ts",
     "db:apply-sql": "tsx scripts/apply-sql.ts",
     "build": "prisma generate && tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit"

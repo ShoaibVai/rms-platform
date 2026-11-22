@@ -372,7 +372,8 @@ pnpm db:generate        # prisma generate
 pnpm db:migrate         # apply migrations as the owner role
 pnpm db:seed            # idempotent demo fixture (branch-1, branch-2)
 pnpm db:lint-rls        # fails if a tenant table lacks RLS
-pnpm db:parity          # information_schema diff: schema.sql vs prisma migrations
+pnpm db:parity:local    # disposable DBs: schema.sql vs prisma migrations (no env needed)
+pnpm db:parity          # same diff against PARITY_SQL_URL / PARITY_PRISMA_URL (CI)
 
 # Quality
 pnpm lint

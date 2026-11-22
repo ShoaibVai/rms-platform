@@ -25,7 +25,8 @@
     "db:seed": "pnpm --filter @rms/db run db:seed",
     "db:reset": "pnpm --filter @rms/db run db:reset",
     "db:lint-rls": "pnpm --filter @rms/db run db:lint-rls",
-    "db:parity": "pnpm --filter @rms/db run db:parity"
+    "db:parity": "pnpm --filter @rms/db run db:parity",
+    "db:parity:local": "pnpm --filter @rms/db run db:parity:local"
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",

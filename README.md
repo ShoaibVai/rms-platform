@@ -4,6 +4,11 @@ Engineered architecture for the platform specified in **RMS Feature & UI Specifi
 
 > Spec feature IDs (`CUS-*`, `OPS-*`, `MGT-*`, `TEC-*`, `UI-*`, `SCR-*`) are cited throughout so every architectural element traces back to a requirement.
 
+> **Implementation status (2026-11-22):** Phases 1–3 are implemented and green —
+> `pnpm verify`, `db:lint-rls`, `db:parity:local`, integration and security suites.
+> Phase 4 (`packages/ui-kit` + the four PWAs) is **not started**; the `apps/` trees
+> contain only READMEs. Treat the layout below as the target, not the current tree.
+
 ## Architecture at a glance
 
 - **Monorepo**: 4 React PWAs (guest, staff, KDS, admin) + NestJS modular monolith (`api`) + `worker` (outbox relay + Redis Stream consumers) + `voice-gateway` — one language, one contract package.
