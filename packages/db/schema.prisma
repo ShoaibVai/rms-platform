@@ -33,6 +33,7 @@ model Organization {
   recipes        Recipe[]
   guests         Guest[]
   loyaltyAccounts LoyaltyAccount[]
+  loyaltyTransactions LoyaltyTransaction[]
 
   @@map("organizations")
 }
@@ -454,7 +455,7 @@ model Guest {
 
   org           Organization     @relation(fields: [orgId], references: [id], onDelete: Cascade)
   reservations  Reservation[]
-  loyaltyAccount LoyaltyAccount?
+  loyaltyAccounts LoyaltyAccount[]
   orders        Order[]
 
   @@unique([orgId, email])
@@ -477,13 +478,14 @@ model Reservation {
   guest  Guest?           @relation(fields: [guestId], references: [id], onDelete: SetNull)
   table  RestaurantTable? @relation(fields: [tableId], references: [id])
 
-  @@unique([branchId, tableId, slot])
+  /// MGT-05: slot uniqueness is a partial, status-aware index created in SQL
+  /// (idx_reservations_table_slot); Prisma cannot express it.
   @@map("reservations")
 }
 
 model LoyaltyAccount {
-  guestId String @id @map("guest_id") @db.Uuid
   orgId   String @map("org_id") @db.Uuid
+  guestId String @map("guest_id") @db.Uuid
   points  Int    @default(0)
   tier    String @default("bronze")
 
@@ -491,19 +493,21 @@ model LoyaltyAccount {
   org          Organization         @relation(fields: [orgId], references: [id])
   transactions LoyaltyTransaction[]
 
-  @@unique([orgId, guestId])
+  @@id([orgId, guestId])
   @@map("loyalty_accounts")
 }
 
 model LoyaltyTransaction {
   id        BigInt   @id @default(autoincrement())
+  orgId     String   @map("org_id") @db.Uuid
   accountId String   @map("account_id") @db.Uuid
   delta     Int
   reason    String
   orderId   String?  @map("order_id") @db.Uuid
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
-  account LoyaltyAccount @relation(fields: [accountId], references: [guestId], onDelete: Cascade)
+  org     Organization   @relation(fields: [orgId], references: [id])
+  account LoyaltyAccount @relation(fields: [orgId, accountId], references: [orgId, guestId], onDelete: Cascade)
   order   Order?         @relation(fields: [orderId], references: [id])
 
   @@map("loyalty_transactions")

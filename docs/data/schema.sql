@@ -322,25 +322,31 @@ CREATE TABLE reservations (
     slot        timestamptz NOT NULL,
     status      text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','confirmed','seated','no_show','cancelled')),
     source      text NOT NULL DEFAULT 'qr' CHECK (source IN ('qr','phone','whatsapp','walk_in')),
-    created_at  timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (branch_id, table_id, slot)                      -- double-booking guard (MGT-05)
+    created_at  timestamptz NOT NULL DEFAULT now()
 );
+-- MGT-05: only live reservations hold a slot; unassigned tables never conflict and
+-- a cancelled/no-show row must not block re-booking.
+CREATE UNIQUE INDEX idx_reservations_table_slot ON reservations (branch_id, table_id, slot)
+    WHERE status IN ('pending','confirmed') AND table_id IS NOT NULL;
 
 CREATE TABLE loyalty_accounts (
-    guest_id uuid PRIMARY KEY REFERENCES guests(id) ON DELETE CASCADE,
     org_id   uuid NOT NULL REFERENCES organizations(id),
+    guest_id uuid NOT NULL REFERENCES guests(id) ON DELETE CASCADE,
     points   int NOT NULL DEFAULT 0,
     tier     text NOT NULL DEFAULT 'bronze' CHECK (tier IN ('bronze','silver','gold')),
-    UNIQUE (org_id, guest_id)
+    PRIMARY KEY (org_id, guest_id)           -- one account per org, not per guest (MGT-12, ADR-004)
 );
 
 CREATE TABLE loyalty_transactions (          -- points ledger; balance is derived
     id          bigserial PRIMARY KEY,
-    account_id  uuid NOT NULL REFERENCES loyalty_accounts(guest_id) ON DELETE CASCADE,
+    org_id      uuid NOT NULL REFERENCES organizations(id),
+    account_id  uuid NOT NULL,
     delta       int NOT NULL,
     reason      text NOT NULL,               -- order_placed | redeemed | adjusted | expired
     order_id    uuid,                        -- FK added after orders (deferred, see §7)
-    created_at  timestamptz NOT NULL DEFAULT now()
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT fk_loyalty_transactions_account
+        FOREIGN KEY (org_id, account_id) REFERENCES loyalty_accounts(org_id, guest_id) ON DELETE CASCADE
 );
 
 -- ---------------------------------------------------------------------------
@@ -789,8 +795,8 @@ CREATE POLICY purchase_order_items_tenant_scope ON purchase_order_items
 
 ALTER TABLE loyalty_transactions ENABLE ROW LEVEL SECURITY;
 CREATE POLICY loyalty_transactions_tenant_scope ON loyalty_transactions
-    USING (EXISTS (SELECT 1 FROM loyalty_accounts la WHERE la.guest_id = loyalty_transactions.account_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM loyalty_accounts la WHERE la.guest_id = loyalty_transactions.account_id));
+    USING (org_id = rms_current_org_id())
+    WITH CHECK (org_id = rms_current_org_id());
 
 ALTER TABLE order_items ENABLE ROW LEVEL SECURITY;
 CREATE POLICY order_items_tenant_scope ON order_items

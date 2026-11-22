@@ -56,7 +56,12 @@ export function createLoyaltyConsumer(
         }
 
         const existing = await tx.loyaltyTransaction.findFirst({
-          where: { accountId: order.guestId, orderId: order.id, reason: 'order_accrual' },
+          where: {
+            orgId: scope.orgId,
+            accountId: order.guestId,
+            orderId: order.id,
+            reason: 'order_accrual',
+          },
           select: { id: true },
         });
         if (existing) {
@@ -65,20 +70,21 @@ export function createLoyaltyConsumer(
         }
 
         const account = await tx.loyaltyAccount.upsert({
-          where: { guestId: order.guestId },
+          where: { orgId_guestId: { orgId: scope.orgId, guestId: order.guestId } },
           update: { points: { increment: points } },
-          create: { guestId: order.guestId, orgId: scope.orgId, points, tier: 'bronze' },
+          create: { orgId: scope.orgId, guestId: order.guestId, points, tier: 'bronze' },
           select: { points: true },
         });
 
         const tier = tierForPoints(account.points, policy);
         await tx.loyaltyAccount.update({
-          where: { guestId: order.guestId },
+          where: { orgId_guestId: { orgId: scope.orgId, guestId: order.guestId } },
           data: { tier },
         });
 
         await tx.loyaltyTransaction.create({
           data: {
+            orgId: scope.orgId,
             accountId: order.guestId,
             delta: points,
             reason: 'order_accrual',

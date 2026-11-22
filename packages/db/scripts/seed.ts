@@ -847,7 +847,7 @@ async function seedData(): Promise<void> {
   ] as const) {
     const guestId = id(guestN);
     await prisma.loyaltyAccount.upsert({
-      where: { guestId },
+      where: { orgId_guestId: { orgId: ORG, guestId } },
       update: { points, tier },
       create: { guestId, orgId: ORG, points, tier },
     });
@@ -858,9 +858,9 @@ async function seedData(): Promise<void> {
   });
   await prisma.loyaltyTransaction.createMany({
     data: [
-      { accountId: id(1101), delta: 120, reason: 'seed:order_placed' },
-      { accountId: id(1101), delta: -100, reason: 'seed:redeemed' },
-      { accountId: id(1102), delta: 60, reason: 'seed:order_placed' },
+      { orgId: ORG, accountId: id(1101), delta: 120, reason: 'seed:order_placed' },
+      { orgId: ORG, accountId: id(1101), delta: -100, reason: 'seed:redeemed' },
+      { orgId: ORG, accountId: id(1102), delta: 60, reason: 'seed:order_placed' },
     ],
   });
 
