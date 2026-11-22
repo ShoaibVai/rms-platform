@@ -516,6 +516,7 @@ model Order {
   guestSessionId String?   @map("guest_session_id") @db.Uuid
   guestId        String?   @map("guest_id") @db.Uuid
   orderNo        String    @map("order_no")
+  businessDate   DateTime  @default(dbgenerated("CURRENT_DATE")) @map("business_date") @db.Date
   channel        String
   status         String    @default("draft")
   subtotal       Decimal   @default(0) @db.Decimal(12, 2)
@@ -544,7 +545,7 @@ model Order {
   billSplits  BillSplit[]
   loyaltyTransactions LoyaltyTransaction[]
 
-  @@unique([branchId, orderNo], map: "idx_orders_no_daily")
+  @@unique([branchId, businessDate, orderNo], map: "idx_orders_business_day")
   @@map("orders")
 }
 

@@ -353,6 +353,7 @@ CREATE TABLE orders (
     guest_session_id uuid REFERENCES guest_sessions(id) ON DELETE SET NULL,
     guest_id        uuid REFERENCES guests(id) ON DELETE SET NULL,   -- set when identified
     order_no        text NOT NULL,           -- human-readable, per-branch daily sequence
+    business_date   date NOT NULL DEFAULT CURRENT_DATE,  -- branch-local day of the sequence (ADR-008)
     channel         text NOT NULL CHECK (channel IN ('qr','waiter','voice')),
     status          text NOT NULL DEFAULT 'draft'
                     CHECK (status IN ('draft','placed','fired','partially_ready','ready','served','closed','voided','unpaid')),
@@ -370,7 +371,8 @@ CREATE TABLE orders (
     created_at      timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX idx_orders_branch_status ON orders (branch_id, status) WHERE status NOT IN ('closed','voided');
-CREATE UNIQUE INDEX idx_orders_no_daily ON orders (branch_id, order_no);
+-- ADR-008: the daily sequence restarts on the branch's local day, so the day is part of the key.
+CREATE UNIQUE INDEX idx_orders_business_day ON orders (branch_id, business_date, order_no);
 
 CREATE TABLE order_items (
     id                 uuid PRIMARY KEY DEFAULT rms_uuid_v7(),

@@ -11,6 +11,7 @@ import type {
 } from '@rms/shared-types';
 import { money } from '../platform/money.js';
 import { conflict, forbidden, notFound } from '../platform/problems.js';
+import { businessDate, businessDateAsDate } from '../platform/time.js';
 import { TenantService } from '../platform/tenant.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import { FloorService } from '../floor/floor.service.js';
@@ -1187,12 +1188,14 @@ export class OrderingService {
     },
   ): Promise<{ row: OrderRow }> {
     const orderId = randomUUID();
+    // ADR-008: the sequence resets on the branch's local day; persist that day.
+    const day = businessDate(input.branch.timezone);
     const orderNo = await this.nextOrderNo(
       tx,
       input.branchId,
       input.tableId,
       input.branch.code,
-      input.branch.timezone,
+      day,
     );
     const totals = computeTotalsFromResolved(
       input.lines,
@@ -1210,6 +1213,7 @@ export class OrderingService {
         guestSessionId: input.guestSessionId,
         serverStaffId: input.serverStaffId,
         orderNo,
+        businessDate: businessDateAsDate(day),
         channel: input.channel,
         status: 'placed',
         subtotal: totals.subtotal,
@@ -1332,25 +1336,26 @@ export class OrderingService {
   }
 
   /**
-   * Daily per-branch sequence. An advisory lock serialises concurrent creates for the
-   * same branch, which keeps `order_no` gap-free without a counter table.
+   * Daily per-branch sequence (ADR-008). An advisory lock serialises concurrent
+   * creates for the same branch, which keeps `order_no` gap-free without a
+   * counter table. The caller supplies the branch-local business date, which is
+   * both the reset boundary and part of the unique key.
    */
   private async nextOrderNo(
     tx: Prisma.TransactionClient,
     branchId: string,
     tableId: string | null,
     branchCode: string,
-    timezone: string,
+    day: string,
   ): Promise<string> {
     // Serialises concurrent creates for the same branch without a counter table.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${branchId}))`;
 
-    // "Daily" means the branch's local day, not UTC (AGENTS §6, time rule).
     const rows = await tx.$queryRaw<Array<{ count: number }>>`
       SELECT count(*)::int AS count
       FROM orders
       WHERE branch_id = ${branchId}::uuid
-        AND (created_at AT TIME ZONE ${timezone})::date = (now() AT TIME ZONE ${timezone})::date
+        AND business_date = ${day}::date
     `;
     const sequence = (rows[0]?.count ?? 0) + 1;
 
