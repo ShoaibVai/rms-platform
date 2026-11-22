@@ -45,7 +45,18 @@ async function main(): Promise<void> {
 const entry = process.argv[1];
 if (entry && import.meta.url === pathToFileURL(entry).href) {
   main().catch((error: unknown) => {
-    console.error(error);
+    // pino is not constructed if bootstrap itself failed; emit one JSON line to stderr
+    // so the failure is still machine-readable (AGENTS §6: no console.* in services).
+    process.stderr.write(
+      `${JSON.stringify({
+        level: 60,
+        msg: 'api bootstrap failed',
+        err:
+          error instanceof Error
+            ? { name: error.name, message: error.message, stack: error.stack }
+            : { error },
+      })}\n`,
+    );
     process.exit(1);
   });
 }

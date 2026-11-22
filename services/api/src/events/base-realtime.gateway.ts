@@ -1,7 +1,10 @@
 import type { OnGatewayConnection, OnGatewayInit } from '@nestjs/websockets';
 import type { Socket } from 'socket.io';
 import type { Namespace } from '@rms/shared-types';
+// Nest reads these classes from decorator metadata, so they must stay value imports.
+// eslint-disable-next-line @typescript-eslint/consistent-type-imports
 import { RealtimeRegistry } from './realtime.registry.js';
+// eslint-disable-next-line @typescript-eslint/consistent-type-imports
 import { ReplayService } from './replay.service.js';
 
 export function handshakeToken(socket: Socket): string | null {

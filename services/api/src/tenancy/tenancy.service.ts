@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { Prisma as PrismaNs } from '@prisma/client';
 import QRCode from 'qrcode';

@@ -13,7 +13,6 @@ export default tseslint.config(
       '**/.planning/**',
       'docs/**',
       '.agents/**',
-      'services/api/**',
       'skills-lock.json',
       'packages/**/src/**/*.js',
       '**/playwright-report/**',

@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { Prisma as PrismaNs } from '@prisma/client';
 import { TABLE_STATUSES } from '@rms/shared-types';
-import type { FloorResponse, Shift } from '@rms/shared-types';
+import type { Shift } from '@rms/shared-types';
 
 type TableStatus = (typeof TABLE_STATUSES)[number];
 import type { FloorResponse as FloorResponseType } from '@rms/shared-types';

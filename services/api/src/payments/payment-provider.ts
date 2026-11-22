@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { PaymentMethod, PaymentProviderName } from '@rms/shared-types';
-import { AppConfig } from '../config/app-config.service.js';
+import type { AppConfig } from '../config/app-config.service.js';
 import { notConfigured } from '../platform/problems.js';
 
 export const PAYMENT_ADAPTERS = Symbol('PAYMENT_ADAPTERS');
