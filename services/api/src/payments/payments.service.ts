@@ -19,6 +19,7 @@ import { badRequest, conflict, forbidden, notConfigured, notFound } from '../pla
 import { TenantService } from '../platform/tenant.service.js';
 import { createAdapters } from './payment-provider.js';
 import type { PaymentAdapters } from './payment-provider.js';
+import { claimWebhookEvent, markWebhookEvent, webhookErrorMessage } from './webhook-inbox.js';
 import type { CashClaimDto, PaymentInitDto, PaymentSplitDto, TipDto } from './dto/payment.dto.js';
 
 interface GuestActorInput {
@@ -396,22 +397,35 @@ export class PaymentsService {
     const parsed = stripeWebhookEventSchema.safeParse(JSON.parse(rawBody.toString('utf8')));
     if (!parsed.success) throw badRequest('Malformed Stripe event');
 
-    const duplicate = await this.recordWebhook('stripe', parsed.data.id, parsed.data);
-    if (duplicate) return { received: true, duplicate: true };
+    const claim = await claimWebhookEvent(this.prisma, 'stripe', parsed.data.id, parsed.data);
+    if (claim === 'processed') return { received: true, duplicate: true };
     if (parsed.data.type !== 'payment_intent.succeeded') {
+      await markWebhookEvent(this.prisma, 'stripe', parsed.data.id, 'processed');
       return { received: true, duplicate: false };
     }
 
     const object = parsed.data.data.object;
     const metadata = (object.metadata ?? {}) as Record<string, unknown>;
-    await this.settleFromProvider({
-      provider: 'stripe',
-      providerRef: String(object.id ?? ''),
-      orgId: typeof metadata.org_id === 'string' ? metadata.org_id : null,
-      branchId: typeof metadata.branch_id === 'string' ? metadata.branch_id : null,
-      providerAmount: typeof object.amount_received === 'number' ? object.amount_received : null,
-    });
+    try {
+      await this.settleFromProvider({
+        provider: 'stripe',
+        providerRef: String(object.id ?? ''),
+        orgId: typeof metadata.org_id === 'string' ? metadata.org_id : null,
+        branchId: typeof metadata.branch_id === 'string' ? metadata.branch_id : null,
+        providerAmount: typeof object.amount_received === 'number' ? object.amount_received : null,
+      });
+    } catch (error) {
+      await markWebhookEvent(
+        this.prisma,
+        'stripe',
+        parsed.data.id,
+        'failed',
+        webhookErrorMessage(error),
+      );
+      throw error;
+    }
 
+    await markWebhookEvent(this.prisma, 'stripe', parsed.data.id, 'processed');
     return { received: true, duplicate: false };
   }
 
@@ -429,54 +443,43 @@ export class PaymentsService {
       typeof parsed.data.payload.event_id === 'string'
         ? parsed.data.payload.event_id
         : `${parsed.data.event}-${Date.now()}`;
-    const duplicate = await this.recordWebhook('razorpay', eventId, parsed.data);
-    if (duplicate) return { received: true, duplicate: true };
-    if (parsed.data.event !== 'payment.captured') return { received: true, duplicate: false };
+    const claim = await claimWebhookEvent(this.prisma, 'razorpay', eventId, parsed.data);
+    if (claim === 'processed') return { received: true, duplicate: true };
+    if (parsed.data.event !== 'payment.captured') {
+      await markWebhookEvent(this.prisma, 'razorpay', eventId, 'processed');
+      return { received: true, duplicate: false };
+    }
 
     const payment = parsed.data.payload.payment as { entity?: Record<string, unknown> } | undefined;
     const entity = payment?.entity ?? {};
     const notes = (entity.notes ?? {}) as Record<string, unknown>;
 
-    await this.settleFromProvider({
-      provider: 'razorpay',
-      providerRef: String(entity.id ?? ''),
-      orgId: typeof notes.org_id === 'string' ? notes.org_id : null,
-      branchId: typeof notes.branch_id === 'string' ? notes.branch_id : null,
-      providerAmount: typeof entity.amount === 'number' ? entity.amount : null,
-    });
+    try {
+      await this.settleFromProvider({
+        provider: 'razorpay',
+        providerRef: String(entity.id ?? ''),
+        orgId: typeof notes.org_id === 'string' ? notes.org_id : null,
+        branchId: typeof notes.branch_id === 'string' ? notes.branch_id : null,
+        providerAmount: typeof entity.amount === 'number' ? entity.amount : null,
+      });
+    } catch (error) {
+      await markWebhookEvent(
+        this.prisma,
+        'razorpay',
+        eventId,
+        'failed',
+        webhookErrorMessage(error),
+      );
+      throw error;
+    }
 
+    await markWebhookEvent(this.prisma, 'razorpay', eventId, 'processed');
     return { received: true, duplicate: false };
   }
 
   // -------------------------------------------------------------------------
   // Internals
   // -------------------------------------------------------------------------
-
-  private async recordWebhook(
-    provider: string,
-    eventId: string,
-    payload: unknown,
-  ): Promise<boolean> {
-    try {
-      await this.prisma.webhookEvent.create({
-        data: {
-          provider,
-          eventId,
-          payload: payload as PrismaNs.InputJsonValue,
-        },
-      });
-      return false;
-    } catch (error) {
-      if (
-        typeof error === 'object' &&
-        error !== null &&
-        (error as { code?: unknown }).code === 'P2002'
-      ) {
-        return true;
-      }
-      throw error;
-    }
-  }
 
   private async settleFromProvider(input: {
     provider: 'stripe' | 'razorpay';

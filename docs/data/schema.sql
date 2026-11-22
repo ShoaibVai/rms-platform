@@ -476,11 +476,16 @@ CREATE TABLE bill_splits (                   -- per-guest portions of one order
     status     text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','failed'))
 );
 
-CREATE TABLE webhook_events (                -- idempotent provider webhook intake
-    provider   text NOT NULL,
-    event_id   text NOT NULL,
-    payload    jsonb NOT NULL,
-    received_at timestamptz NOT NULL DEFAULT now(),
+CREATE TABLE webhook_events (                -- idempotent provider webhook intake (ADR-007)
+    provider     text NOT NULL,
+    event_id     text NOT NULL,
+    payload      jsonb NOT NULL,
+    status       text NOT NULL DEFAULT 'pending'
+                 CHECK (status IN ('pending','processed','failed')),
+    attempts     int NOT NULL DEFAULT 0,
+    last_error   text,
+    received_at  timestamptz NOT NULL DEFAULT now(),
+    processed_at timestamptz,
     PRIMARY KEY (provider, event_id)
 );
 

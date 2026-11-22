@@ -680,10 +680,14 @@ model BillSplit {
 }
 
 model WebhookEvent {
-  provider   String
-  eventId    String   @map("event_id")
-  payload    Json     @db.JsonB
-  receivedAt DateTime @default(now()) @map("received_at") @db.Timestamptz(6)
+  provider    String
+  eventId     String    @map("event_id")
+  payload     Json      @db.JsonB
+  status      String    @default("pending")
+  attempts    Int       @default(0)
+  lastError   String?   @map("last_error")
+  receivedAt  DateTime  @default(now()) @map("received_at") @db.Timestamptz(6)
+  processedAt DateTime? @map("processed_at") @db.Timestamptz(6)
 
   @@id([provider, eventId])
   @@map("webhook_events")
