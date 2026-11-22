@@ -1,0 +1,22 @@
+{
+  "id": "chatcmpl-recorded",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_recorded_1",
+            "type": "function",
+            "function": {
+              "name": "add_item",
+              "arguments": "{\"menu_item_id\":\"00000000-0000-4000-8000-000000000201\",\"qty\":2,\"notes\":null}"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

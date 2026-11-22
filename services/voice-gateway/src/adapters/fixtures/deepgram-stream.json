@@ -1,0 +1,16 @@
+[
+  {
+    "type": "Results",
+    "is_final": false,
+    "channel": {
+      "alternatives": [{ "transcript": "i would like", "confidence": 0.71 }]
+    }
+  },
+  {
+    "type": "Results",
+    "is_final": true,
+    "channel": {
+      "alternatives": [{ "transcript": "I would like two chicken biryanis.", "confidence": 0.94 }]
+    }
+  }
+]

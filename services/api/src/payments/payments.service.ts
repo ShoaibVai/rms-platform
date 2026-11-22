@@ -1,0 +1,625 @@
+import { randomUUID } from 'node:crypto';
+import { Inject, Injectable } from '@nestjs/common';
+import type { Payment } from '@prisma/client';
+import { Prisma as PrismaNs } from '@prisma/client';
+import type { PrismaClient } from '@prisma/client';
+import {
+  razorpayWebhookEventSchema,
+  stripeWebhookEventSchema,
+  type PaymentMethod,
+} from '@rms/shared-types';
+import { AppConfig } from '../config/app-config.service.js';
+import { PRISMA } from '../config/tokens.js';
+import { AuditService } from '../audit/audit.service.js';
+import { OutboxService } from '../events/outbox.service.js';
+import { OrderingService } from '../ordering/ordering.service.js';
+import { AppLogger } from '../platform/logger.service.js';
+import { money } from '../platform/money.js';
+import { badRequest, conflict, forbidden, notConfigured, notFound } from '../platform/problems.js';
+import { TenantService } from '../platform/tenant.service.js';
+import { createAdapters } from './payment-provider.js';
+import type { PaymentAdapters } from './payment-provider.js';
+import type { CashClaimDto, PaymentInitDto, PaymentSplitDto, TipDto } from './dto/payment.dto.js';
+
+interface GuestActorInput {
+  orgId: string;
+  branchId: string;
+  guestSessionId: string;
+}
+
+const PROVIDER_FOR_METHOD: Record<'card' | 'upi_qr' | 'wallet', 'stripe' | 'razorpay'> = {
+  card: 'stripe',
+  upi_qr: 'razorpay',
+  wallet: 'razorpay',
+};
+
+/**
+ * Payments (ADR-007, CUS-04/05). Cardholder data never enters RMS; the ledger only
+ * stores provider references, amounts, method and status. Webhooks are the settlement
+ * source of truth.
+ */
+@Injectable()
+export class PaymentsService {
+  private readonly adapters: PaymentAdapters;
+
+  constructor(
+    private readonly config: AppConfig,
+    private readonly tenant: TenantService,
+    private readonly ordering: OrderingService,
+    private readonly outbox: OutboxService,
+    private readonly audit: AuditService,
+    private readonly logger: AppLogger,
+    @Inject(PRISMA) private readonly prisma: PrismaClient,
+  ) {
+    this.adapters = createAdapters(config);
+  }
+
+  async initPayment(
+    actor: GuestActorInput,
+    orderId: string,
+    dto: PaymentInitDto,
+  ): Promise<{
+    payment_id: string;
+    gateway_session_url: string | null;
+    qr_payload: string | null;
+  }> {
+    return this.tenant.transactionFor(
+      { orgId: actor.orgId, branchIds: [actor.branchId] },
+      async (tx) => {
+        const order = await this.ordering.getGuestOrderForPayment(
+          tx,
+          orderId,
+          actor.guestSessionId,
+        );
+        if (!order) throw notFound('Order not found');
+        if (order.status === 'closed' || order.status === 'voided') {
+          throw conflict('order-closed', 'Order is closed', 'This order can no longer be paid.');
+        }
+
+        const providerName = PROVIDER_FOR_METHOD[dto.method];
+        const adapter = this.adapters[providerName];
+        if (!adapter.isConfigured()) {
+          throw notConfigured(`${providerName} is not configured for this deployment`);
+        }
+
+        const remaining = await this.remaining(tx, order.id, order.total);
+        if (remaining.lte(0)) {
+          throw conflict('already-paid', 'Order is already paid', 'Nothing is outstanding.');
+        }
+
+        const session = await adapter.createSession({
+          orderId: order.id,
+          branchId: actor.branchId,
+          amount: money(remaining),
+          currency: order.currency,
+        });
+
+        const tip = dto.tip_amount ? new PrismaNs.Decimal(dto.tip_amount) : new PrismaNs.Decimal(0);
+        const payment = await tx.payment.create({
+          data: {
+            orderId: order.id,
+            branchId: actor.branchId,
+            provider: providerName,
+            providerRef: session.providerRef,
+            method: dto.method,
+            amount: remaining,
+            tipAmount: tip,
+            status: 'pending',
+          },
+        });
+
+        await this.audit.record(tx, {
+          orgId: actor.orgId,
+          branchId: actor.branchId,
+          actorRole: 'guest',
+          action: 'payment.initiated',
+          entity: 'payments',
+          entityId: payment.id,
+          after: { provider: providerName, amount: money(remaining), method: dto.method },
+        });
+
+        return {
+          payment_id: payment.id,
+          gateway_session_url: session.gatewaySessionUrl,
+          qr_payload: session.qrPayload,
+        };
+      },
+    );
+  }
+
+  /** Offline fallback: parks the bill for staff cash collection and pings the floor. */
+  async claimCash(
+    actor: GuestActorInput,
+    orderId: string,
+    dto: CashClaimDto,
+  ): Promise<{ payment_id: string; status: 'pending'; request_id: string | null }> {
+    return this.tenant.transactionFor(
+      { orgId: actor.orgId, branchIds: [actor.branchId] },
+      async (tx) => {
+        const order = await this.ordering.getGuestOrderForPayment(
+          tx,
+          orderId,
+          actor.guestSessionId,
+        );
+        if (!order) throw notFound('Order not found');
+        if (order.status === 'closed' || order.status === 'voided') {
+          throw conflict('order-closed', 'Order is closed', 'This order can no longer be paid.');
+        }
+
+        const remaining = await this.remaining(tx, order.id, order.total);
+        if (remaining.lte(0))
+          throw conflict('already-paid', 'Order is already paid', 'Nothing is outstanding.');
+
+        const payment = await tx.payment.create({
+          data: {
+            orderId: order.id,
+            branchId: actor.branchId,
+            provider: 'cash',
+            providerRef: `cash-${randomUUID()}`,
+            method: 'cash',
+            amount: remaining,
+            status: 'pending',
+          },
+        });
+
+        let requestId: string | null = null;
+        if (order.tableId) {
+          const request = await this.ordering.createHumanHelpInTx(tx, {
+            branchId: actor.branchId,
+            tableId: order.tableId,
+            orderId: order.id,
+            reason: dto.note ? `Cash collection: ${dto.note}` : 'Cash collection requested',
+          });
+          requestId = request.id;
+        }
+
+        await this.audit.record(tx, {
+          orgId: actor.orgId,
+          branchId: actor.branchId,
+          actorRole: 'guest',
+          action: 'payment.cash_claim',
+          entity: 'payments',
+          entityId: payment.id,
+          after: { amount: money(remaining) },
+        });
+
+        return { payment_id: payment.id, status: 'pending', request_id: requestId };
+      },
+    );
+  }
+
+  async split(
+    actor: GuestActorInput,
+    orderId: string,
+    dto: PaymentSplitDto,
+  ): Promise<{ parts: Array<{ label: string; payment_id: string; amount: string }> }> {
+    return this.tenant.transactionFor(
+      { orgId: actor.orgId, branchIds: [actor.branchId] },
+      async (tx) => {
+        const order = await this.ordering.getGuestOrderForPayment(
+          tx,
+          orderId,
+          actor.guestSessionId,
+        );
+        if (!order) throw notFound('Order not found');
+        if (order.status === 'closed' || order.status === 'voided') {
+          throw conflict('order-closed', 'Order is closed', 'This order can no longer be split.');
+        }
+
+        const remaining = await this.remaining(tx, order.id, order.total);
+        const total = dto.parts.reduce(
+          (sum, part) => sum.add(new PrismaNs.Decimal(part.amount)),
+          new PrismaNs.Decimal(0),
+        );
+        if (total.gt(remaining)) {
+          throw badRequest('Split parts exceed the outstanding amount', {
+            outstanding: money(remaining),
+            requested: money(total),
+          });
+        }
+
+        const created: Array<{ label: string; payment_id: string; amount: string }> = [];
+        for (const part of dto.parts) {
+          const payment = await tx.payment.create({
+            data: {
+              orderId: order.id,
+              branchId: actor.branchId,
+              provider: 'cash',
+              providerRef: `split-${randomUUID()}`,
+              method: 'cash',
+              amount: new PrismaNs.Decimal(part.amount),
+              status: 'pending',
+            },
+          });
+          created.push({
+            label: part.label,
+            payment_id: payment.id,
+            amount: money(payment.amount),
+          });
+        }
+
+        await this.audit.record(tx, {
+          orgId: actor.orgId,
+          branchId: actor.branchId,
+          actorRole: 'guest',
+          action: 'payment.split_created',
+          entity: 'orders',
+          entityId: order.id,
+          after: { parts: created.length, total: money(total) },
+        });
+
+        return { parts: created };
+      },
+    );
+  }
+
+  async addTip(
+    actor: GuestActorInput,
+    orderId: string,
+    dto: TipDto,
+  ): Promise<{ payment_id: string; tip_amount: string }> {
+    return this.tenant.transactionFor(
+      { orgId: actor.orgId, branchIds: [actor.branchId] },
+      async (tx) => {
+        const payment = await tx.payment.findFirst({
+          where: { id: dto.payment_id, orderId, branchId: actor.branchId },
+        });
+        if (!payment) throw notFound('Payment not found');
+        if (payment.status !== 'captured') {
+          throw conflict(
+            'payment-not-captured',
+            'Tip not allowed yet',
+            'Tips attach to captured payments.',
+          );
+        }
+
+        const updated = await tx.payment.update({
+          where: { id: payment.id },
+          data: { tipAmount: new PrismaNs.Decimal(dto.amount) },
+        });
+
+        await this.audit.record(tx, {
+          orgId: actor.orgId,
+          branchId: actor.branchId,
+          actorRole: 'guest',
+          action: 'payment.tip',
+          entity: 'payments',
+          entityId: payment.id,
+          after: { tip_amount: money(updated.tipAmount) },
+        });
+
+        return { payment_id: updated.id, tip_amount: money(updated.tipAmount) };
+      },
+    );
+  }
+
+  async receipt(actor: GuestActorInput, orderId: string): Promise<Record<string, unknown>> {
+    return this.tenant.transactionFor(
+      { orgId: actor.orgId, branchIds: [actor.branchId] },
+      async (tx) => {
+        const order = await this.ordering.getOrderReceiptHeader(tx, orderId, actor.guestSessionId);
+        if (!order) throw notFound('Order not found');
+        const payments = await tx.payment.findMany({
+          where: { orderId: order.id },
+          orderBy: { createdAt: 'asc' },
+        });
+
+        return {
+          order_id: order.id,
+          order_no: order.orderNo,
+          // The PDF render + object storage job lands with the worker (Phase 3).
+          receipt_url: `https://rms.example/receipts/${order.id}`,
+          totals: {
+            subtotal: money(order.subtotal),
+            tax: money(order.taxAmount),
+            service_charge: money(order.serviceCharge),
+            discount: money(order.discountAmount),
+            total: money(order.total),
+          },
+          payments: payments.map((payment) => ({
+            payment_id: payment.id,
+            provider: payment.provider,
+            method: payment.method,
+            amount: money(payment.amount),
+            tip_amount: money(payment.tipAmount),
+            status: payment.status,
+            captured_at: payment.capturedAt?.toISOString() ?? null,
+          })),
+        };
+      },
+    );
+  }
+
+  /** Staff confirm cash received; settles the order when the balance reaches zero. */
+  async cashCollected(input: {
+    orgId: string;
+    branchIds: string[];
+    staffId: string;
+    roleKey: string | null;
+    orderId: string;
+    amount: string;
+  }): Promise<{ payment_id: string; order_closed: boolean }> {
+    return this.tenant.transactionFor(
+      { orgId: input.orgId, branchIds: input.branchIds },
+      async (tx) => {
+        const order = await this.ordering.getOrderForSettlement(tx, input.orderId);
+        if (!order) throw notFound('Order not found');
+        if (order.status === 'closed') {
+          throw conflict('order-closed', 'Order already closed', 'This order is settled.');
+        }
+
+        const pending = await tx.payment.findFirst({
+          where: { orderId: order.id, provider: 'cash', status: 'pending' },
+          orderBy: { createdAt: 'asc' },
+        });
+
+        const amount = new PrismaNs.Decimal(input.amount);
+        const payment =
+          pending ??
+          (await tx.payment.create({
+            data: {
+              orderId: order.id,
+              branchId: order.branchId,
+              provider: 'cash',
+              providerRef: `cash-${randomUUID()}`,
+              method: 'cash',
+              amount,
+              status: 'pending',
+            },
+          }));
+
+        await this.capture(tx, {
+          orgId: input.orgId,
+          payment,
+          amount,
+          actorRole: input.roleKey,
+          actorId: input.staffId,
+        });
+
+        const closed = await this.closeIfSettled(tx, order.id, input.orgId);
+        return { payment_id: payment.id, order_closed: closed };
+      },
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Webhooks (signature-verified, idempotent via webhook_events)
+  // -------------------------------------------------------------------------
+
+  async handleStripe(
+    rawBody: Buffer,
+    signature: string | undefined,
+  ): Promise<{ received: true; duplicate: boolean }> {
+    if (!this.adapters.stripe.verifySignature(rawBody, signature)) {
+      throw badRequest('Stripe signature verification failed');
+    }
+    const parsed = stripeWebhookEventSchema.safeParse(JSON.parse(rawBody.toString('utf8')));
+    if (!parsed.success) throw badRequest('Malformed Stripe event');
+
+    const duplicate = await this.recordWebhook('stripe', parsed.data.id, parsed.data);
+    if (duplicate) return { received: true, duplicate: true };
+    if (parsed.data.type !== 'payment_intent.succeeded') {
+      return { received: true, duplicate: false };
+    }
+
+    const object = parsed.data.data.object;
+    const metadata = (object.metadata ?? {}) as Record<string, unknown>;
+    await this.settleFromProvider({
+      provider: 'stripe',
+      providerRef: String(object.id ?? ''),
+      orgId: typeof metadata.org_id === 'string' ? metadata.org_id : null,
+      branchId: typeof metadata.branch_id === 'string' ? metadata.branch_id : null,
+      providerAmount: typeof object.amount_received === 'number' ? object.amount_received : null,
+    });
+
+    return { received: true, duplicate: false };
+  }
+
+  async handleRazorpay(
+    rawBody: Buffer,
+    signature: string | undefined,
+  ): Promise<{ received: true; duplicate: boolean }> {
+    if (!this.adapters.razorpay.verifySignature(rawBody, signature)) {
+      throw badRequest('Razorpay signature verification failed');
+    }
+    const parsed = razorpayWebhookEventSchema.safeParse(JSON.parse(rawBody.toString('utf8')));
+    if (!parsed.success) throw badRequest('Malformed Razorpay event');
+
+    const eventId =
+      typeof parsed.data.payload.event_id === 'string'
+        ? parsed.data.payload.event_id
+        : `${parsed.data.event}-${Date.now()}`;
+    const duplicate = await this.recordWebhook('razorpay', eventId, parsed.data);
+    if (duplicate) return { received: true, duplicate: true };
+    if (parsed.data.event !== 'payment.captured') return { received: true, duplicate: false };
+
+    const payment = parsed.data.payload.payment as { entity?: Record<string, unknown> } | undefined;
+    const entity = payment?.entity ?? {};
+    const notes = (entity.notes ?? {}) as Record<string, unknown>;
+
+    await this.settleFromProvider({
+      provider: 'razorpay',
+      providerRef: String(entity.id ?? ''),
+      orgId: typeof notes.org_id === 'string' ? notes.org_id : null,
+      branchId: typeof notes.branch_id === 'string' ? notes.branch_id : null,
+      providerAmount: typeof entity.amount === 'number' ? entity.amount : null,
+    });
+
+    return { received: true, duplicate: false };
+  }
+
+  // -------------------------------------------------------------------------
+  // Internals
+  // -------------------------------------------------------------------------
+
+  private async recordWebhook(
+    provider: string,
+    eventId: string,
+    payload: unknown,
+  ): Promise<boolean> {
+    try {
+      await this.prisma.webhookEvent.create({
+        data: {
+          provider,
+          eventId,
+          payload: payload as PrismaNs.InputJsonValue,
+        },
+      });
+      return false;
+    } catch (error) {
+      if (
+        typeof error === 'object' &&
+        error !== null &&
+        (error as { code?: unknown }).code === 'P2002'
+      ) {
+        return true;
+      }
+      throw error;
+    }
+  }
+
+  private async settleFromProvider(input: {
+    provider: 'stripe' | 'razorpay';
+    providerRef: string;
+    orgId: string | null;
+    branchId: string | null;
+    providerAmount: number | null;
+  }): Promise<void> {
+    if (!input.orgId || !input.branchId || !input.providerRef) {
+      this.logger.warn(
+        { provider: input.provider, providerRef: input.providerRef },
+        'webhook missing routing metadata; acknowledged without settlement',
+      );
+      return;
+    }
+
+    const orgId = input.orgId;
+    const branchId = input.branchId;
+
+    await this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const payment = await tx.payment.findFirst({
+        where: { provider: input.provider, providerRef: input.providerRef },
+      });
+      if (!payment) {
+        this.logger.warn(
+          { provider: input.provider, providerRef: input.providerRef },
+          'webhook for unknown payment',
+        );
+        return;
+      }
+      if (payment.status === 'captured') return;
+
+      const providerAmount =
+        input.providerAmount === null
+          ? payment.amount
+          : new PrismaNs.Decimal(input.providerAmount).div(100);
+
+      await this.capture(tx, {
+        orgId,
+        payment,
+        amount: providerAmount,
+        actorId: null,
+        actorRole: 'system',
+      });
+
+      await this.closeIfSettled(tx, payment.orderId, orgId);
+    });
+  }
+
+  private async capture(
+    tx: PrismaNs.TransactionClient,
+    input: {
+      orgId: string;
+      payment: Payment;
+      amount: PrismaNs.Decimal;
+      actorId: string | null;
+      actorRole: string | null;
+    },
+  ): Promise<void> {
+    const capturedAt = new Date();
+    const updated = await tx.payment.update({
+      where: { id: input.payment.id },
+      data: { status: 'captured', capturedAt, amount: input.amount },
+    });
+
+    await this.outbox.append(tx, {
+      aggregateType: 'payment',
+      aggregateId: updated.id,
+      eventType: 'payment.captured',
+      branchId: updated.branchId,
+      payload: {
+        payment_id: updated.id,
+        order_id: updated.orderId,
+        amount: money(updated.amount),
+        tip_amount: money(updated.tipAmount),
+        method: updated.method as PaymentMethod,
+        provider: updated.provider as 'stripe' | 'razorpay' | 'cash',
+      },
+    });
+
+    await this.audit.record(tx, {
+      orgId: input.orgId,
+      branchId: updated.branchId,
+      actorId: input.actorId,
+      actorRole: input.actorRole,
+      action: 'payment.captured',
+      entity: 'payments',
+      entityId: updated.id,
+      before: { status: input.payment.status },
+      after: { status: 'captured', amount: money(updated.amount) },
+    });
+  }
+
+  /**
+   * Payments owns the ledger; ordering owns the order. When captured funds cover the
+   * bill, ordering closes the order and emits order.closed (ADR-001).
+   */
+  private async closeIfSettled(
+    tx: PrismaNs.TransactionClient,
+    orderId: string,
+    orgId: string,
+  ): Promise<boolean> {
+    const [sum, payments] = await Promise.all([
+      tx.payment.aggregate({
+        where: { orderId, status: 'captured' },
+        _sum: { amount: true },
+      }),
+      tx.payment.findMany({
+        where: { orderId, status: 'captured' },
+        select: { id: true },
+      }),
+    ]);
+
+    return this.ordering.closeOrderInTx(tx, {
+      orgId,
+      orderId,
+      capturedTotal: sum._sum.amount ?? new PrismaNs.Decimal(0),
+      paymentIds: payments.map((payment) => payment.id),
+    });
+  }
+
+  private async remaining(
+    tx: PrismaNs.TransactionClient,
+    orderId: string,
+    total: PrismaNs.Decimal,
+  ): Promise<PrismaNs.Decimal> {
+    const captured = await tx.payment.aggregate({
+      where: { orderId, status: 'captured' },
+      _sum: { amount: true },
+    });
+    return new PrismaNs.Decimal(total).sub(captured._sum.amount ?? 0);
+  }
+
+  /** Exposed for shift reconciliation and tests. */
+  assertStaff(actor: { kind: string }): void {
+    if (actor.kind !== 'staff') throw forbidden('Staff route');
+  }
+
+  get stripe(): PaymentAdapters['stripe'] {
+    return this.adapters.stripe;
+  }
+
+  get razorpay(): PaymentAdapters['razorpay'] {
+    return this.adapters.razorpay;
+  }
+}

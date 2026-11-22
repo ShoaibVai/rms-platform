@@ -1,0 +1,141 @@
+# 01 — REST API Contracts
+
+Base URLs (via nginx):
+- `https://{host}/g` — guest surface (guest session token)
+- `https://{host}/s` — staff surface (JWT)
+- `https://{host}/a` — admin surface (JWT, role-scoped)
+- `https://{host}/i` — internal surface (service token: voice-gateway, worker)
+
+Conventions: JSON only; errors use RFC 9457 problem+json; all mutating guest/staff endpoints accept `Idempotency-Key` (stored 24 h, replayed responses are identical); pagination via `?cursor=&limit=`; money as decimal strings.
+
+## 1. Guest endpoints (`/g`, auth: `Authorization: Bearer <guest-token>` from QR bootstrap)
+
+### Bootstrap
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/g/session` | Body `{ qr_token }` → `{ session_token, branch, table, locale }`. Mints guest session (CUS-01). |
+| GET | `/g/menu?locale=bn` | Effective menu (org ⨝ overrides, in-stock only). `ETag: "menu:v42"` cached by PWA. |
+| GET | `/g/menu/items/{id}` | Item detail + modifier groups + allergens (CUS-10/12). |
+| GET | `/g/menu/suggestions?kind=popular` | Top items for quick replies (CUS-14). |
+
+### Ordering
+```http
+POST /g/orders
+Idempotency-Key: 6f1c9b2e-...
+{ "items": [
+    { "menu_item_id": "uuid", "qty": 2,
+      "modifier_ids": ["uuid-spicy-hot", "uuid-raita"],
+      "notes": "one without onion" } ],
+  "allergy_flags": ["peanuts"] }
+```
+`201` → `{ "order": { "id", "order_no", "status": "placed", "estimated_prep_min": 18, "total": "1120.00" }, "order_events_cursor": 481500 }`. Availability validated server-side; a sold-out item returns `409` with `suggestions[]` (UI-18 behavior).
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/g/orders/{id}` | Order + items + status timeline (CUS-06). |
+| POST | `/g/orders/{id}/items` | Add items pre-close (same body as create). |
+| DELETE | `/g/orders/{id}/items/{lineId}` | Remove own line while `pending`. |
+| POST | `/g/human-help` | `{ reason? }` → floor staff alert + WS ack (CUS-09). |
+
+### Payment (CUS-04)
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/g/orders/{id}/pay/init` | `{ method: "upi_qr" \| "card" \| "wallet", split? }` → `{ payment_id, gateway_session_url, qr_payload }` — hosted checkout only (ADR-007). |
+| POST | `/g/orders/{id}/pay/split` | `{ parts: [{ label, amount, item_line_ids[] }] }` → per-part `payment_id`s. |
+| POST | `/g/orders/{id}/pay/cash-claim` | Marks table as awaiting staff cash collection (offline fallback). |
+| POST | `/g/orders/{id}/tip` | Tip on captured payment → tip pool (MGT-07). |
+| GET | `/g/orders/{id}/receipt` | JSON receipt + `receipt_url` (PDF in object storage) (CUS-05). |
+
+### Post-visit (CUS-05, CUS-07)
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/g/review-token` | One-time link token for review prompt (short TTL, single-use). |
+| GET | `/g/loyalty?phone=+8801…` | Points + tier lookup, OTP-verified (CUS-07). |
+
+## 2. Staff endpoints (`/s`, auth: JWT, RBAC via permission keys)
+
+### Order taking (OPS-01, 04, 05)
+```http
+POST /s/orders
+{ "table_id": "uuid-tbl", "channel": "waiter",
+  "items": [ { "menu_item_id": "uuid", "qty": 1, "modifier_ids": [] } ] }
+```
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/s/orders/{id}/fire` | Fire all `pending` lines → KDS routing + KOT print (OPS-01/09). |
+| POST | `/s/orders/{id}/lines/{lineId}/void` | `{ reason }` — needs approval unless caller has `orders.void` (OPS-04). |
+| POST | `/s/orders/{id}/lines/{lineId}/comp` | Same flow, `comp` action. |
+| GET | `/s/approvals` / `POST /s/approvals/{id}/decide` | Manager approval inbox (OPS-06). |
+
+### KDS (OPS-02, 03)
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/s/kds/tickets` | Snapshot: active tickets for branch (or `?station=grill`) — WS pushes deltas on top. |
+| POST | `/s/kds/lines/{lineId}/bump` | Mark line ready; idempotent; last active line per order → `order.ready` (UI-21). |
+| POST | `/s/kds/tickets/{orderId}/recall` | Re-fire recalled items. |
+| POST | `/s/kds/tickets/{orderId}/reprint` | KOT reprint with print-log audit (UI-25). |
+
+### Floor & tables (MGT-04)
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/s/floor` | Zones + tables + status + open order refs. |
+| PATCH | `/s/tables/{id}` | `{ status }` transitions (available↔dirty↔blocked…). |
+| GET | `/s/shifts/current` / `POST /s/shifts/{id}/close` | Shift + cash reconciliation (OPS-08): body `{ counted_cash }` → variance. |
+| POST | `/s/orders/{id}/cash-collected` | Staff confirms cash received `{ amount }`; settles the order when fully paid. |
+
+## 3. Admin endpoints (`/a`, JWT ≥ manager; `owner`-only routes marked)
+
+| Group | Representative endpoints |
+|---|---|
+| Branches (MGT-10) | `GET/POST /a/branches`, `PATCH /a/branches/{id}` (incl. `voice_config`, persona), `GET /a/branches/{id}/switch` (re-scoped token, UI-35) |
+| Menu (MGT-16) | `POST /a/menu/items`, `PATCH /a/menu/items/{id}`, `PUT /a/branches/{id}/overrides/{itemId}` (price/86/availability count), `POST /a/menu/publish` (bumps `menu_version`) |
+| QR builder (MGT-16, UI-31) | `GET /a/branches/{id}/qr-sheet?format=pdf` — per-table QR print sheet |
+| Floor plan (MGT-04) | `PUT /a/branches/{id}/floor` — zones + table geometry in one transaction |
+| Inventory (MGT-02) | `GET /a/inventory?low=true`, `POST /a/inventory/adjust` (permission `inventory.adjust`), `POST /a/inventory/waste` |
+| Recipes (MGT-03) | `PUT /a/recipes/{itemId}` → recalculated plate cost + margin in response (UI-34) |
+| Procurement (MGT-08) | `POST /a/pos`, `POST /a/pos/{id}/receive` (goods receipt → `purchase` movements) |
+| Reservations (MGT-05) | `GET/POST /a/reservations`, `PATCH /a/reservations/{id}` (status transitions) |
+| Staffing (MGT-06) | `PUT /a/schedules`, `GET /a/timeclock`, `POST /a/payroll/run` (owner; integration adapter) |
+| CRM & loyalty (MGT-11/12) | `GET /a/guests?segment=vip`, `GET /a/guests/{id}` (profile drawer payload, UI-37), `POST /a/loyalty/rules` |
+| Reports (MGT-09/17/18) | `GET /a/reports/sales?by=item\|hour\|branch`, `GET /a/reports/pnl?date=`, `POST /a/reports/custom` (async → job id + download URL), `GET /a/reports/voice-funnel` (UI-36) |
+| Settings (SCR-17) | `GET/PUT /a/settings/{key}`, `GET/PUT /a/rbac/roles/{id}/permissions` (matrix source, UI-32), `GET /a/integrations` |
+
+## 4. Internal endpoints (`/i`, auth: service token, never proxied publicly)
+
+Used by the voice agent's tools and workers (see voice doc §3.2): `POST /i/cart/items`, `PATCH /i/cart/items/{lineId}`, `DELETE /i/cart/items/{lineId}`, `GET /i/cart`, `POST /i/cart/filters`, `GET /i/menu/search?q=&filters=`, `GET /i/menu/items/{id}`, `GET /i/menu/suggestions`, `POST /i/human-help`, `POST /i/cart/checkout`. Cart is the pre-order draft keyed by guest session; checkout converts it to an `orders` row (channel `voice`).
+
+Voice-gateway session bridge (ADR-005). The gateway has no database access, so every
+`voice_sessions` / `voice_turns` write and every funnel event goes through these
+endpoints with the service token. The guest token is verified inside the api; it is
+never trusted as a branch claim by the gateway.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/i/voice/sessions` | Verify guest token, create/resume the voice session, return persona/greeting/providers and retention policy. |
+| `GET` | `/i/voice/sessions/{id}/menu-context` | Compact, token-budgeted effective menu (id, name, price, dietary tags, allergens, top-3 modifiers, sold-out). |
+| `POST` | `/i/voice/sessions/{id}/turns` | Append one `voice_turns` row (role, text, tool calls, per-stage latency, STT confidence). |
+| `POST` | `/i/voice/sessions/{id}/events` | Report one funnel event: `voice.cart_first_item`, `voice.checkout_intended` or `voice.handoff`. |
+| `POST` | `/i/voice/sessions/{id}/end` | Finalize outcome, turn count, average confidence and total latency → `voice.session_ended`. |
+
+Bootstrap returns `session_id`, `org_id`, `branch_id`, `guest_session_id`, `table_id`,
+`locale`, `persona`, `greeting`, `menu_version`, `providers`, `retention_days`. Sample
+payloads and zod schemas live in `packages/shared-types/src/rest-internal.ts`; the WS
+frame contract is in `packages/shared-types/src/voice.ts`.
+
+## 5. Webhooks (signature-verified, idempotent via `webhook_events`)
+
+| Path | Provider | Handling |
+|---|---|---|
+| `POST /webhooks/payments/stripe` | Stripe | Verify `Stripe-Signature`; on `payment_intent.succeeded` → `payment.captured` event; receipt job; order `closed` when fully settled. |
+| `POST /webhooks/payments/razorpay` | Razorpay | Verify HMAC; same outcome. |
+| `POST /webhooks/reservations/whatsapp` | Meta | Parse booking intent → pending reservation for manager confirmation. |
+
+## 6. Error model (RFC 9457)
+
+```json
+{ "type": "https://rms.example/errors/sold-out",
+  "title": "Item no longer available", "status": 409,
+  "detail": "Beef Biryani was just 86'd",
+  "suggestions": ["uuid-chicken-biryani", "uuid-mutton-biryani"] }
+```
+Guest-facing errors never leak branch or tenant data beyond the active branch; 429 carries `Retry-After`; 5xx carries a support link (UI-41 behavior).

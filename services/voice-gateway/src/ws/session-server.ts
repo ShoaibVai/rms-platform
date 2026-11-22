@@ -1,0 +1,443 @@
+import { WebSocketServer, WebSocket } from 'ws';
+import type { IncomingMessage } from 'node:http';
+import type { Redis } from 'ioredis';
+import type { Logger } from 'pino';
+import {
+  VOICE_SAMPLE_RATE_HZ,
+  voiceClientFrameSchema,
+  type VoiceMenuContextItem,
+  type VoiceServerFrame,
+  type VoiceSessionBootstrapResponse,
+} from '@rms/shared-types';
+import type { VoiceEnv } from '../config/env.js';
+import type { Metrics } from '../core/metrics.js';
+import { createAdapters } from '../adapters/factory.js';
+import type { AdapterSet } from '../adapters/types.js';
+import { VoiceFsm } from '../fsm/session-fsm.js';
+import { InternalApiError, type InternalClient } from '../internal/client.js';
+import { SessionReporter } from '../analytics/session-reporter.js';
+import { compileMenuContext } from '../agent/menu-context.js';
+import { VoiceOrchestrator } from '../agent/orchestrator.js';
+
+interface Runtime {
+  ws: WebSocket;
+  session: VoiceSessionBootstrapResponse;
+  fsm: VoiceFsm;
+  adapters: AdapterSet;
+  orchestrator: VoiceOrchestrator;
+  menuItems: VoiceMenuContextItem[];
+  activeKey: string;
+  sttStarted: boolean;
+  lastPartial: string;
+  turnFinalized: boolean;
+  finalTimer: NodeJS.Timeout | null;
+  closed: boolean;
+}
+
+function send(ws: WebSocket, frame: VoiceServerFrame): void {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame));
+}
+
+/**
+ * One WebSocket per voice session (docs/architecture/04 §1). PCM16 in, JSON
+ * frames out. The socket server owns no database state; every write goes through
+ * the orchestrator → `/i/voice/*`.
+ */
+export class VoiceWsServer {
+  private server: WebSocketServer | null = null;
+  private heartbeat: NodeJS.Timeout | null = null;
+  private readonly sessions = new Map<string, Runtime>();
+  private readonly byBranch = new Map<string, Set<Runtime>>();
+
+  constructor(
+    private readonly env: VoiceEnv,
+    private readonly redis: Redis,
+    private readonly client: InternalClient,
+    private readonly metrics: Metrics,
+    private readonly logger: Logger,
+  ) {}
+
+  async start(): Promise<void> {
+    this.server = new WebSocketServer({ port: this.env.VOICE_WS_PORT, path: '/voice/stream' });
+    this.server.on('connection', (ws, request) => {
+      void this.onConnection(ws, request);
+    });
+    this.server.on('error', (error) => {
+      this.logger.error({ err: error }, 'voice websocket server error');
+    });
+
+    this.heartbeat = setInterval(() => {
+      for (const ws of this.server?.clients ?? []) {
+        const socket = ws as WebSocket & { isAlive?: boolean };
+        if (socket.isAlive === false) {
+          socket.terminate();
+          continue;
+        }
+        socket.isAlive = false;
+        socket.ping();
+      }
+    }, 30_000);
+    this.heartbeat.unref();
+    this.logger.info({ port: this.env.VOICE_WS_PORT }, 'voice websocket server listening');
+  }
+
+  async stop(): Promise<void> {
+    if (this.heartbeat) clearInterval(this.heartbeat);
+    for (const runtime of [...this.sessions.values()]) {
+      await this.closeRuntime(runtime, 'gateway_shutdown');
+    }
+    await new Promise<void>((resolve) => {
+      if (!this.server) return resolve();
+      this.server.close(() => resolve());
+    });
+    this.server = null;
+  }
+
+  /** Menu stream hook: push an 86 to every active session in the branch. */
+  onSoldOut(
+    branchId: string,
+    item: { menu_item_id: string; name: string; suggestions: string[] },
+  ): void {
+    for (const runtime of this.byBranch.get(branchId) ?? []) {
+      runtime.menuItems = runtime.menuItems.map((entry) =>
+        entry.id === item.menu_item_id ? { ...entry, sold_out: true } : entry,
+      );
+      this.refreshMenu(runtime);
+      send(runtime.ws, {
+        type: 'menu.item_sold_out',
+        menu_item_id: item.menu_item_id,
+        name: item.name,
+        suggestions: item.suggestions,
+      });
+    }
+    this.metrics.inc('rms_voice_menu_pushes_total', { type: 'sold_out' });
+  }
+
+  onRestored(branchId: string, item: { menu_item_id: string }): void {
+    for (const runtime of this.byBranch.get(branchId) ?? []) {
+      runtime.menuItems = runtime.menuItems.map((entry) =>
+        entry.id === item.menu_item_id ? { ...entry, sold_out: false } : entry,
+      );
+      this.refreshMenu(runtime);
+    }
+    this.metrics.inc('rms_voice_menu_pushes_total', { type: 'restored' });
+  }
+
+  private refreshMenu(runtime: Runtime): void {
+    runtime.orchestrator.updateMenu(
+      compileMenuContext(runtime.menuItems, {
+        locale: runtime.session.locale,
+        persona: runtime.session.persona,
+        branchName: runtime.session.branch_name,
+      }),
+    );
+  }
+
+  private async onConnection(ws: WebSocket, request: IncomingMessage): Promise<void> {
+    const url = new URL(request.url ?? '/voice/stream', 'ws://localhost');
+    const token = url.searchParams.get('token');
+    const locale = url.searchParams.get('locale') ?? undefined;
+
+    if (!token) {
+      send(ws, {
+        type: 'error',
+        code: 'missing_token',
+        message: 'A guest session token is required.',
+        retryable: false,
+      });
+      ws.close(1008, 'missing token');
+      return;
+    }
+
+    let runtime: Runtime;
+    try {
+      const session = await this.client.bootstrap(token, locale);
+      const menu = await this.client.menuContext(session.session_id);
+      const adapters = createAdapters(
+        this.env,
+        session.providers,
+        menu.items.map((item) => ({
+          id: item.id,
+          name: item.name,
+          requiredModifierCount: item.required_modifier_count,
+        })),
+        session.locale,
+      );
+      const fsm = new VoiceFsm(this.redis, session.session_id);
+      await fsm.create({
+        locale: session.locale,
+        branchId: session.branch_id,
+        guestSessionId: session.guest_session_id,
+        tableId: session.table_id,
+      });
+
+      const activeKey = `rms:voice:active:${session.guest_session_id}`;
+      const claimed = await this.redis.set(
+        activeKey,
+        session.session_id,
+        'EX',
+        this.env.VOICE_MAX_ACTIVE_SECONDS,
+        'NX',
+      );
+      if (claimed !== 'OK') {
+        send(ws, {
+          type: 'error',
+          code: 'session_in_use',
+          message: 'A voice session is already active for this table.',
+          retryable: true,
+        });
+        ws.close(1008, 'session in use');
+        return;
+      }
+
+      const reporter = new SessionReporter(this.client, session, this.logger);
+      const orchestrator = new VoiceOrchestrator({
+        client: this.client,
+        fsm,
+        adapters,
+        session,
+        branchName: session.branch_name,
+        menu: compileMenuContext(menu.items, {
+          locale: session.locale,
+          persona: session.persona,
+          branchName: session.branch_name,
+        }),
+        reporter,
+        send: (frame) => send(ws, frame),
+        logger: this.logger,
+        metrics: this.metrics,
+      });
+
+      runtime = {
+        ws,
+        session,
+        fsm,
+        adapters,
+        orchestrator,
+        menuItems: menu.items,
+        activeKey,
+        sttStarted: false,
+        lastPartial: '',
+        turnFinalized: false,
+        finalTimer: null,
+        closed: false,
+      };
+      this.sessions.set(session.session_id, runtime);
+      const branchSet = this.byBranch.get(session.branch_id) ?? new Set<Runtime>();
+      branchSet.add(runtime);
+      this.byBranch.set(session.branch_id, branchSet);
+      this.metrics.addGauge('rms_voice_active_sessions', 1);
+      this.metrics.inc('rms_voice_sessions_total', { outcome: 'started' });
+      this.logger.info(
+        {
+          sessionId: session.session_id,
+          branchId: session.branch_id,
+          providers: adapters.providers,
+        },
+        'voice session opened',
+      );
+    } catch (error) {
+      const status = error instanceof InternalApiError ? error.status : 500;
+      this.logger.warn({ err: error }, 'voice session bootstrap failed');
+      send(ws, {
+        type: 'error',
+        code: status === 401 ? 'invalid_token' : 'bootstrap_failed',
+        message:
+          status === 401
+            ? 'This table session is no longer valid. Scan the QR code again.'
+            : 'The voice waiter is unavailable right now.',
+        retryable: status >= 500,
+      });
+      ws.close(1008, 'bootstrap failed');
+      return;
+    }
+
+    send(ws, {
+      type: 'session.ready',
+      session_id: runtime.session.session_id,
+      branch_id: runtime.session.branch_id,
+      table_id: runtime.session.table_id,
+      locale: runtime.session.locale,
+      persona: runtime.session.persona,
+      greeting: runtime.session.greeting,
+      menu_version: runtime.session.menu_version,
+    });
+    void runtime.orchestrator.playGreeting(runtime.session.greeting);
+
+    ws.on('pong', () => {
+      (ws as WebSocket & { isAlive?: boolean }).isAlive = true;
+    });
+    ws.on('message', (data, isBinary) => {
+      void this.onMessage(runtime, data as Buffer, isBinary);
+    });
+    ws.on('close', () => {
+      void this.closeRuntime(runtime, 'client_closed');
+    });
+    ws.on('error', (error) => {
+      this.logger.warn({ err: error, sessionId: runtime.session.session_id }, 'voice ws error');
+    });
+  }
+
+  private async onMessage(runtime: Runtime, data: Buffer, isBinary: boolean): Promise<void> {
+    if (isBinary) {
+      await this.ensureStt(runtime);
+      runtime.adapters.stt.pushAudio(data);
+      return;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(data.toString('utf8'));
+    } catch {
+      send(runtime.ws, {
+        type: 'error',
+        code: 'bad_frame',
+        message: 'Frames must be JSON or PCM16 audio.',
+        retryable: true,
+      });
+      return;
+    }
+
+    const frame = voiceClientFrameSchema.safeParse(parsed);
+    if (!frame.success) {
+      send(runtime.ws, {
+        type: 'error',
+        code: 'bad_frame',
+        message: 'Unsupported frame.',
+        retryable: true,
+      });
+      return;
+    }
+
+    switch (frame.data.type) {
+      case 'audio.start':
+        await this.ensureStt(runtime);
+        return;
+      case 'audio.end':
+      case 'turn.end':
+        await this.finishTurn(runtime);
+        return;
+      case 'barge_in':
+        runtime.orchestrator.bargeIn();
+        return;
+      case 'text.input':
+        runtime.lastPartial = frame.data.text;
+        send(runtime.ws, {
+          type: 'transcript.final',
+          text: frame.data.text,
+          confidence: null,
+        });
+        await runtime.orchestrator.runTurn(frame.data.text, null);
+        return;
+      case 'session.close':
+        await this.closeRuntime(runtime, 'client_closed');
+        runtime.ws.close(1000, 'session closed');
+        return;
+    }
+  }
+
+  private async ensureStt(runtime: Runtime): Promise<void> {
+    if (runtime.sttStarted) return;
+    runtime.sttStarted = true;
+    try {
+      await runtime.adapters.stt.start({
+        locale: runtime.session.locale,
+        sampleRate: VOICE_SAMPLE_RATE_HZ,
+        onPartial: (text, confidence) => {
+          if (!text) return;
+          runtime.lastPartial = text;
+          send(runtime.ws, { type: 'transcript.partial', text, confidence });
+          void runtime.fsm
+            .snapshot()
+            .then((snapshot) =>
+              snapshot.state === 'listening'
+                ? runtime.fsm.transition('transcribing')
+                : snapshot.state,
+            )
+            .catch(() => undefined);
+        },
+        onFinal: (text, confidence) => {
+          if (runtime.turnFinalized) return;
+          runtime.turnFinalized = true;
+          if (runtime.finalTimer) {
+            clearTimeout(runtime.finalTimer);
+            runtime.finalTimer = null;
+          }
+          send(runtime.ws, { type: 'transcript.final', text, confidence });
+          void runtime.orchestrator.runTurn(text, confidence).finally(() => {
+            runtime.turnFinalized = false;
+            runtime.lastPartial = '';
+          });
+        },
+        onError: (error) => {
+          this.logger.warn(
+            { err: error, sessionId: runtime.session.session_id },
+            'stt adapter error',
+          );
+          send(runtime.ws, {
+            type: 'error',
+            code: 'stt_failed',
+            message: 'I could not hear that. Please try again.',
+            retryable: true,
+          });
+        },
+      });
+    } catch (error) {
+      runtime.sttStarted = false;
+      this.logger.warn({ err: error }, 'stt start failed');
+      send(runtime.ws, {
+        type: 'error',
+        code: 'stt_unavailable',
+        message: 'Voice input is unavailable. You can type instead.',
+        retryable: true,
+      });
+    }
+  }
+
+  private async finishTurn(runtime: Runtime): Promise<void> {
+    await this.ensureStt(runtime);
+    runtime.turnFinalized = false;
+    if (runtime.finalTimer) clearTimeout(runtime.finalTimer);
+    runtime.finalTimer = setTimeout(() => {
+      runtime.finalTimer = null;
+      if (runtime.turnFinalized || !runtime.lastPartial) return;
+      runtime.turnFinalized = true;
+      send(runtime.ws, {
+        type: 'transcript.final',
+        text: runtime.lastPartial,
+        confidence: null,
+      });
+      void runtime.orchestrator.runTurn(runtime.lastPartial, null).finally(() => {
+        runtime.turnFinalized = false;
+        runtime.lastPartial = '';
+      });
+    }, 3_000);
+
+    try {
+      await runtime.adapters.stt.endTurn();
+    } catch (error) {
+      this.logger.warn({ err: error }, 'stt endTurn failed');
+      if (runtime.finalTimer) clearTimeout(runtime.finalTimer);
+      runtime.finalTimer = null;
+    }
+  }
+
+  private async closeRuntime(runtime: Runtime, reason: string): Promise<void> {
+    if (runtime.closed) return;
+    runtime.closed = true;
+    if (runtime.finalTimer) clearTimeout(runtime.finalTimer);
+    this.sessions.delete(runtime.session.session_id);
+    const branchSet = this.byBranch.get(runtime.session.branch_id);
+    branchSet?.delete(runtime);
+    if (branchSet && branchSet.size === 0) this.byBranch.delete(runtime.session.branch_id);
+    this.metrics.addGauge('rms_voice_active_sessions', -1);
+    this.metrics.inc('rms_voice_sessions_total', { outcome: reason });
+    await this.releaseActiveKey(runtime);
+    await runtime.orchestrator.close();
+    this.logger.info({ sessionId: runtime.session.session_id, reason }, 'voice session closed');
+  }
+
+  private async releaseActiveKey(runtime: Runtime): Promise<void> {
+    await this.redis.del(runtime.activeKey).catch(() => undefined);
+  }
+}

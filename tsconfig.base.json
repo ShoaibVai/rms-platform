@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "forceConsistentCasingInFileNames": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "composite": false,
+    "incremental": true,
+    "baseUrl": ".",
+    "paths": {
+      "@rms/shared-types": ["packages/shared-types/src/index.ts"],
+      "@rms/shared-types/*": ["packages/shared-types/src/*"],
+      "@rms/db": ["packages/db/src/index.ts"],
+      "@rms/db/*": ["packages/db/src/*"],
+      "@rms/ui-kit": ["packages/ui-kit/src/index.ts"],
+      "@rms/ui-kit/*": ["packages/ui-kit/src/*"]
+    }
+  }
+}

@@ -1,0 +1,9 @@
+# Local development overrides — publishes data services for host-side Prisma/tests.
+# The base docker-compose.yml stays production-shaped (no published ports).
+services:
+  postgres:
+    ports:
+      - '5432:5432'
+  redis:
+    ports:
+      - '6379:6379'

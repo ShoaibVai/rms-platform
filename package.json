@@ -1,0 +1,51 @@
+{
+  "name": "rms-platform",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "RMS — voice-first restaurant management system",
+  "packageManager": "pnpm@11.21.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "pnpm -r --if-present run build",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "tsc -p tsconfig.json --noEmit && pnpm -r --if-present run typecheck",
+    "test": "vitest run packages services tests/contract",
+    "test:contract": "vitest run tests/contract",
+    "test:integration": "vitest run tests/integration --no-file-parallelism",
+    "test:security": "vitest run tests/security",
+    "test:e2e": "playwright test",
+    "verify": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm test && pnpm test:contract && pnpm build",
+    "db:generate": "pnpm --filter @rms/db run db:generate",
+    "db:migrate": "pnpm --filter @rms/db run db:migrate",
+    "db:seed": "pnpm --filter @rms/db run db:seed",
+    "db:reset": "pnpm --filter @rms/db run db:reset",
+    "db:lint-rls": "pnpm --filter @rms/db run db:lint-rls",
+    "db:parity": "pnpm --filter @rms/db run db:parity"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.17.0",
+    "@types/node": "^22.10.5",
+    "@types/pg": "^8.11.10",
+    "@types/ws": "^8.18.2",
+    "dotenv": "^16.6.1",
+    "eslint": "^9.17.0",
+    "eslint-import-resolver-typescript": "^3.7.0",
+    "eslint-plugin-import-x": "^4.6.0",
+    "globals": "^15.14.0",
+    "ioredis": "^5.11.1",
+    "pg": "^8.13.1",
+    "prettier": "^3.4.2",
+    "reflect-metadata": "^0.2.2",
+    "socket.io-client": "^4.8.4",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "^8.19.0",
+    "vitest": "^2.1.8",
+    "ws": "^8.21.3"
+  }
+}
