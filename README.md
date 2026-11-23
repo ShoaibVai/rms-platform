@@ -4,10 +4,11 @@ Engineered architecture for the platform specified in **RMS Feature & UI Specifi
 
 > Spec feature IDs (`CUS-*`, `OPS-*`, `MGT-*`, `TEC-*`, `UI-*`, `SCR-*`) are cited throughout so every architectural element traces back to a requirement.
 
-> **Implementation status (2026-11-22):** Phases 1–3 are implemented and green —
-> `pnpm verify`, `db:lint-rls`, `db:parity:local`, integration and security suites.
-> Phase 4 (`packages/ui-kit` + the four PWAs) is **not started**; the `apps/` trees
-> contain only READMEs. Treat the layout below as the target, not the current tree.
+> **Implementation status (2026-11-23):** Phases 1–4 are implemented and green —
+> `pnpm verify`, `db:lint-rls`, `db:parity:local`, integration, security and the
+> Playwright smoke (`pnpm test:e2e`). The four PWAs live in `apps/*`, the shared
+> component/protocol layer in `packages/ui-kit`. Admin is a working slice (branches,
+> menu overrides, publish, QR sheet); the remaining SCR-10…17 screens are additive.
 
 ## Architecture at a glance
 

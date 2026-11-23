@@ -1,0 +1,43 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  min-height: 100dvh;
+  overscroll-behavior: none;
+}
+
+.kds-shell {
+  width: min(100%, 100rem);
+  margin: 0 auto;
+  padding: 0 1rem 4rem;
+}
+
+.ticket-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(18rem, 1fr));
+  gap: 0.8rem;
+  align-items: start;
+}
+
+.bump-btn {
+  min-height: 3rem;
+  padding: 0.4rem 0.9rem;
+  border-radius: 10px;
+  border: 1px solid var(--rms-line);
+  background: var(--rms-bg);
+  color: var(--rms-text);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.bump-btn:hover {
+  border-color: var(--rms-ok);
+  color: var(--rms-ok);
+}
+
+.bump-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}

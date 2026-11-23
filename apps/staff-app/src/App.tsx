@@ -1,0 +1,132 @@
+import {
+  Badge,
+  Button,
+  ConnectivityBanner,
+  connectRealtime,
+  useHashRoute,
+  useOnline,
+  useOutboxCount,
+  useOutboxFlush,
+} from '@rms/ui-kit';
+import { useQueryClient } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
+import { outbox } from './api.js';
+import { clearStaff, loadStaff, refreshStaff, type StaffSession } from './auth.js';
+import { ApprovalsScreen } from './screens/Approvals.js';
+import { FloorScreen } from './screens/Floor.js';
+import { LoginScreen } from './screens/Login.js';
+import { ShiftScreen } from './screens/Shift.js';
+
+export function App(): JSX.Element {
+  const [session, setSession] = useState<StaffSession | null>(() => loadStaff());
+  const [alert, setAlert] = useState<string | null>(null);
+  const { path, navigate } = useHashRoute('/floor');
+  const online = useOnline();
+  const pending = useOutboxCount(outbox);
+  const queryClient = useQueryClient();
+
+  useOutboxFlush(outbox);
+
+  // Refresh the 15-minute access token if the app sat idle.
+  useEffect(() => {
+    if (!session) return;
+    const age = Date.now() - (session.obtained_at ?? 0);
+    if (age > 13 * 60_000) {
+      void refreshStaff().then((next) => {
+        if (next) setSession(next);
+        else setSession(null);
+      });
+    }
+  }, [session]);
+
+  useEffect(() => {
+    if (!session) return;
+    const connection = connectRealtime({
+      namespace: '/staff',
+      token: session.access_token,
+      cursorKey: 'rms.staff.lastEventId',
+      onEvent: (envelope) => {
+        if (envelope.type === 'human_help.requested') {
+          const payload = envelope.payload as { table_label?: string };
+          setAlert(
+            payload.table_label ? `Table ${payload.table_label} needs help` : 'A table needs help',
+          );
+        }
+        void queryClient.invalidateQueries({ queryKey: ['floor'] });
+        void queryClient.invalidateQueries({ queryKey: ['approvals'] });
+      },
+      onResync: () => {
+        void queryClient.invalidateQueries();
+      },
+    });
+    return () => connection.disconnect();
+  }, [queryClient, session]);
+
+  if (!session) {
+    return <LoginScreen onSession={(next) => setSession(next)} />;
+  }
+
+  return (
+    <div className="min-h-dvh">
+      <header className="sticky top-0 z-10 border-b border-line bg-[color-mix(in_srgb,var(--rms-bg)_90%,transparent)] backdrop-blur">
+        <div className="staff-shell flex flex-wrap items-center justify-between gap-2 py-3">
+          <div>
+            <p className="m-0 text-[0.7rem] uppercase tracking-[0.25em] text-muted">RMS Staff</p>
+            <p className="rms-display m-0 text-lg leading-tight">{session.staff.full_name}</p>
+          </div>
+          <nav className="flex items-center gap-1" aria-label="Sections">
+            {[
+              { id: '/floor', label: 'Floor' },
+              { id: '/approvals', label: 'Approvals' },
+              { id: '/shift', label: 'Shift' },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                className={`rms-chip ${path === tab.id ? '!border-accent !text-accent' : ''}`}
+                aria-current={path === tab.id ? 'page' : undefined}
+                onClick={() => navigate(tab.id)}
+              >
+                {tab.label}
+              </button>
+            ))}
+            <Badge tone={online ? 'ok' : 'danger'}>{online ? 'live' : 'offline'}</Badge>
+            <Button
+              variant="ghost"
+              onClick={() => {
+                clearStaff();
+                setSession(null);
+              }}
+            >
+              Sign out
+            </Button>
+          </nav>
+        </div>
+        <div className="staff-shell pb-2">
+          <ConnectivityBanner online={online} pending={pending} />
+        </div>
+      </header>
+
+      <main>
+        {path === '/approvals' ? (
+          <ApprovalsScreen />
+        ) : path === '/shift' ? (
+          <ShiftScreen session={session} />
+        ) : (
+          <FloorScreen session={session} />
+        )}
+      </main>
+
+      {alert ? (
+        <div className="fixed bottom-4 left-1/2 z-20 w-[min(92vw,28rem)] -translate-x-1/2">
+          <div className="rms-banner rms-banner--offline justify-between">
+            <span>{alert}</span>
+            <button type="button" className="underline" onClick={() => setAlert(null)}>
+              dismiss
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

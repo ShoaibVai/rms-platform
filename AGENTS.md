@@ -13,14 +13,19 @@ RMS is a voice-first restaurant management system: QR guest ordering, a voice wa
 a staff PWA, a kitchen display (KDS), and a multi-branch admin back office.
 TypeScript end to end.
 
-**Current state:** Phases 1–3 are in place — pnpm workspace, `@rms/shared-types`
+**Current state:** Phases 1–4 are in place — pnpm workspace, `@rms/shared-types`
 contracts, `@rms/db` Prisma schema + migrations + complete RLS, idempotent seed, CI gates,
 `services/api` (auth/RBAC, tenancy, menu, QR/session, ordering, KDS, floor, payments stub,
 voice bridge, outbox + Socket.IO from `/i` cart to checkout), `services/worker` (outbox
-relay + print/inventory/notify/loyalty/report-rollup/retention/DLQ) and
+relay + print/inventory/notify/loyalty/report-rollup/retention/DLQ),
 `services/voice-gateway` (WS FSM, STT/LLM/TTS adapters, agent tools via `/i`, no DB
-access). The four PWAs are **not** implemented yet (Phase 4); nginx wiring already points
-`/voice/` at `voice-gateway:3100`.
+access), `@rms/ui-kit` (design system, API client, typed socket wrapper, Dexie outbox,
+connectivity states) and the four PWAs: `guest-web`, `staff-app`, `kds-app`, `admin-web`.
+nginx serves all four and a Playwright smoke covers QR → order → KDS, offline replay and
+each surface's first screen.
+
+Phase 4 verification: `pnpm build && pnpm test:e2e` (preview servers + real API), or
+`STAGING_URL=https://localhost pnpm exec playwright test` against the compose stack.
 
 The worker owns the relay (`OUTBOX_RELAY_IN_API` defaults to `false`); the stream →
 Socket.IO bridge stays in `api` per ADR-002. Phase 3 verification:
@@ -383,7 +388,8 @@ pnpm test               # unit
 pnpm test:contract      # shared-types vs docs/contracts samples
 pnpm test:security      # role × endpoint matrix (Phase 2+)
 pnpm test:integration   # real Postgres + Redis
-pnpm test:e2e           # Playwright, seeded staging only (Phase 4+)
+pnpm test:e2e           # Playwright: builds apps, starts API + previews (E2E_API_PORT=3110)
+pnpm test:e2e:install   # one-off Chromium download for the E2E runner
 pnpm build
 pnpm verify             # lint + format + typecheck + test + contract + build
 
@@ -422,6 +428,13 @@ curl -fsS http://localhost:3000/health
 
 Out of scope for these phases: loyalty/reputation/AI-insight P2 modules beyond what the
 schema already models.
+
+**Status at HEAD:** phases 1–4 implemented. Phase 4 gate is exercised by
+`pnpm test:e2e` (guest order → KDS push, guest offline replay, KDS offline bump, all four
+apps rendering). The full nginx topology can be checked with
+`infra/scripts/gen-dev-certs.sh && docker compose up -d && STAGING_URL=https://localhost pnpm exec playwright test`.
+Admin depth is intentionally a slice (branches, menu overrides, publish, QR sheet); the
+remaining SCR-10…17 screens are additive, not blockers.
 
 ---
 

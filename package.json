@@ -18,7 +18,8 @@
     "test:contract": "vitest run tests/contract",
     "test:integration": "vitest run tests/integration --no-file-parallelism",
     "test:security": "vitest run tests/security",
-    "test:e2e": "playwright test",
+    "test:e2e": "pnpm build && playwright test",
+    "test:e2e:install": "playwright install chromium",
     "verify": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm test && pnpm test:contract && pnpm build",
     "db:generate": "pnpm --filter @rms/db run db:generate",
     "db:migrate": "pnpm --filter @rms/db run db:migrate",
@@ -30,6 +31,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",
+    "@playwright/test": "^1.49.1",
     "@types/node": "^22.10.5",
     "@types/pg": "^8.11.10",
     "@types/ws": "^8.18.2",

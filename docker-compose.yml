@@ -136,11 +136,13 @@ services:
       - '80:80'
     volumes:
       - ./infra/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./infra/certs:/etc/nginx/certs:ro
       - ./apps/guest-web/dist:/usr/share/nginx/html/guest:ro
       - ./apps/staff-app/dist:/usr/share/nginx/html/staff:ro
       - ./apps/kds-app/dist:/usr/share/nginx/html/kds:ro
       - ./apps/admin-web/dist:/usr/share/nginx/html/admin:ro
-    depends_on: [api]
+    depends_on:
+      api: { condition: service_healthy }
     restart: unless-stopped
 
   prometheus:

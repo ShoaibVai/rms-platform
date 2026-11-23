@@ -37,3 +37,6 @@ Thumbs.db
 playwright-report/
 test-results/
 .tmp/
+
+# Dev TLS
+infra/certs/*.pem

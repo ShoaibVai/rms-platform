@@ -1,0 +1,20 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "types": ["vite/client", "node"],
+    "incremental": false,
+    "baseUrl": ".",
+    "paths": {
+      "@rms/shared-types": ["../../packages/shared-types/src/index.ts"],
+      "@rms/shared-types/*": ["../../packages/shared-types/src/*"],
+      "@rms/ui-kit": ["../../packages/ui-kit/src/index.ts"],
+      "@rms/ui-kit/*": ["../../packages/ui-kit/src/*"]
+    }
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx", "vite.config.ts"]
+}

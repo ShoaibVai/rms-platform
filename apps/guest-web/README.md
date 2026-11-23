@@ -1,4 +1,4 @@
-# guest-web — Guest PWA (SCR-01…07)
+# guest-web - Guest PWA (SCR-01…07)
 
 QR landing → greeting/persona (UI-01…07) → visual menu (SCR-03) or voice conversation (SCR-02) → cart/checkout (SCR-04) → order status (SCR-05) → payment & split (SCR-06) → receipt/review (SCR-07).
 
@@ -9,3 +9,20 @@ QR landing → greeting/persona (UI-01…07) → visual menu (SCR-03) or voice c
 - **Voice UI**: microphone permission on demand (UI-06), AudioWorklet PCM capture, transcript/cart panels, agent state indicator (UI-15), text fallback (UI-16)
 
 Key contract references: `docs/contracts/01-rest-api.md` §1, `02-realtime-channels.md` §3.
+
+## Implemented (Phase 4)
+
+- QR bootstrap `?table=<qr_token>` → menu → item/modifiers → cart → order → live status; human-help and payment-init stubs wired
+- Offline: the order lands in the Dexie outbox with an idempotency key; the pending count stays visible; replay follows the accepted response into the order page
+- Socket: `/guest` namespace with replay cursor and snapshot resync; sold-out and menu republish invalidate the menu
+- Modifier groups enforce min/max and required selection; allergens are shown before ordering
+
+## Running
+
+```bash
+pnpm --filter @rms/guest-web dev     # http://127.0.0.1:4101/guest/
+pnpm exec playwright test tests/e2e/offline-replay.spec.ts
+```
+
+Seed QR tokens: `qr-branch-1-t01` … `qr-branch-1-t12`. Voice capture is Phase 5 work; the
+text/menu path is the shipped ordering flow.

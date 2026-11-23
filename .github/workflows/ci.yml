@@ -100,3 +100,13 @@ jobs:
 
       - name: Security tests (RBAC, IDOR, stale tokens, rate limits)
         run: pnpm test:security
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Phase 4 smoke (four PWAs, live sockets, offline replay)
+        run: pnpm exec playwright test
+        env:
+          E2E_API_PORT: 3110
+          # No worker in the E2E stack: the api relays outbox → stream → socket.
+          OUTBOX_RELAY_IN_API: 'true'
