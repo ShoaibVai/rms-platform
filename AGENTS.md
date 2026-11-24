@@ -464,11 +464,11 @@ inventory, recipes, purchasing, floor plan, reservations, reports/insights, CRM/
 reviews, settings/RBAC, staffing, merchant payment QR). Merchant QR settlement is ADR-009;
 gateway adapters remain disabled stubs.
 
-**Migration status (ADR-010…015):** Stages 0–3 are green —
-`packages/db` Drizzle schema/migrations/RLS/seed; `packages/ai` + AI SDK voice
-gateway; worker on Drizzle with the `print_jobs` ledger. Stage 4 (Hono API +
-`AppType`) and Stage 5 (PWA alignment) are not started; the Nest API remains on
-Prisma until Stage 4.
+**Migration status (ADR-010…015):** Stages 0–3 are green. Stage 4 is in
+progress: Hono now owns the health, QR bootstrap and guest menu read slice
+(`services/api/src/hono/*`, `dist/hono/main.js`) with a live integration test;
+the full route list and Socket.IO remain on Nest until ported. Stage 5 (PWA
+alignment) is not started.
 
 ---
 

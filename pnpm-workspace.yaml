@@ -14,3 +14,4 @@ allowBuilds:
 minimumReleaseAgeExclude:
   - '@ai-sdk/gateway@4.0.154'
   - ai@7.0.181
+  - hono@4.13.21

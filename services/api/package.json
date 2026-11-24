@@ -12,6 +12,8 @@
     "test": "vitest run src"
   },
   "dependencies": {
+    "@hono/node-server": "2.1.11",
+    "@hono/zod-validator": "0.9.1",
     "@nestjs/common": "^10.4.15",
     "@nestjs/core": "^10.4.15",
     "@nestjs/jwt": "^10.2.0",
@@ -26,6 +28,7 @@
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.1",
     "dotenv": "^16.6.1",
+    "hono": "4.13.21",
     "ioredis": "^5.4.2",
     "pino": "^9.6.0",
     "qrcode": "^1.5.4",
