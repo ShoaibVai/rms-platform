@@ -5,6 +5,7 @@ import {
   EmptyState,
   Button,
   Spinner,
+  directionFor,
   useHashRoute,
   useOnline,
   useOutboxCount,
@@ -19,6 +20,7 @@ import { CartScreen } from './screens/Cart.js';
 import { LandingScreen } from './screens/Landing.js';
 import { ItemSheet, MenuScreen } from './screens/Menu.js';
 import { OrderScreen } from './screens/Order.js';
+import { VoiceScreen } from './screens/Voice.js';
 
 export function App(): JSX.Element {
   const [session, setSession] = useState<GuestSession | null>(() => loadSession());
@@ -65,7 +67,7 @@ export function App(): JSX.Element {
   const orderMatch = /^\/order\/([0-9a-f-]+)$/.exec(path);
 
   return (
-    <div className="min-h-dvh">
+    <div className="min-h-dvh" dir={directionFor(locale)}>
       <header className="sticky top-0 z-10 border-b border-line bg-[color-mix(in_srgb,var(--rms-bg)_88%,transparent)] backdrop-blur">
         <div className="guest-shell flex items-center justify-between gap-3 py-3">
           <button type="button" className="text-left" onClick={() => navigate('/menu')}>
@@ -74,6 +76,9 @@ export function App(): JSX.Element {
           </button>
           <div className="flex items-center gap-2">
             <Badge tone={online ? 'ok' : 'danger'}>{online ? 'live' : 'offline'}</Badge>
+            <button type="button" className="rms-chip" onClick={() => navigate('/voice')}>
+              Voice
+            </button>
             <button
               type="button"
               className="rms-chip"
@@ -93,7 +98,14 @@ export function App(): JSX.Element {
       </header>
 
       <main>
-        {orderMatch?.[1] ? (
+        {path === '/voice' ? (
+          <VoiceScreen
+            session={session}
+            locale={locale}
+            onMenu={() => navigate('/menu')}
+            onOrder={(id) => navigate(`/order/${id}`)}
+          />
+        ) : orderMatch?.[1] ? (
           <OrderScreen session={session} orderId={orderMatch[1]} onMenu={() => navigate('/menu')} />
         ) : path === '/cart' ? (
           <CartScreen
@@ -115,6 +127,7 @@ export function App(): JSX.Element {
               cartCount={cartCount}
               onOpenItem={(id) => navigate(`/item/${id}`)}
               onOpenCart={() => navigate('/cart')}
+              onVoice={() => navigate('/voice')}
             />
             {itemMatch?.[1] ? (
               <ItemSheet

@@ -34,6 +34,7 @@ model Organization {
   guests         Guest[]
   loyaltyAccounts LoyaltyAccount[]
   loyaltyTransactions LoyaltyTransaction[]
+  orgSettings    OrgSetting[]
 
   @@map("organizations")
 }
@@ -60,6 +61,8 @@ model Branch {
   tables              RestaurantTable[]
   guestSessions       GuestSession[]
   menuOverrides       BranchMenuOverride[]
+  paymentMethods      BranchPaymentMethod[]
+  reviews             Review[]
   branchInventory     BranchInventory[]
   inventoryMovements  InventoryMovement[]
   purchaseOrders      PurchaseOrder[]
@@ -457,6 +460,7 @@ model Guest {
   reservations  Reservation[]
   loyaltyAccounts LoyaltyAccount[]
   orders        Order[]
+  reviews       Review[]
 
   @@unique([orgId, email])
   @@unique([orgId, phone])
@@ -548,6 +552,7 @@ model Order {
   payments    Payment[]
   billSplits  BillSplit[]
   loyaltyTransactions LoyaltyTransaction[]
+  reviews     Review[]
 
   @@unique([branchId, businessDate, orderNo], map: "idx_orders_business_day")
   @@map("orders")
@@ -643,6 +648,26 @@ model HumanHelpRequest {
   @@map("human_help_requests")
 }
 
+/// Merchant-owned payment QR codes (no gateway): guest scans, staff confirms (CUS-04).
+model BranchPaymentMethod {
+  id            String   @id @default(dbgenerated("rms_uuid_v7()")) @db.Uuid
+  branchId      String   @map("branch_id") @db.Uuid
+  label         String
+  accountName   String?  @map("account_name")
+  accountNumber String?  @map("account_number")
+  note          String?
+  qrImage       String   @map("qr_image")
+  isActive      Boolean  @default(true) @map("is_active")
+  sort          Int      @default(0)
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([branchId, sort])
+  @@map("branch_payment_methods")
+}
+
 model Payment {
   id          String    @id @default(dbgenerated("rms_uuid_v7()")) @db.Uuid
   orderId     String    @map("order_id") @db.Uuid
@@ -654,6 +679,8 @@ model Payment {
   tipAmount   Decimal   @default(0) @map("tip_amount") @db.Decimal(12, 2)
   status      String    @default("pending")
   receiptUrl  String?   @map("receipt_url")
+  customerReference String? @map("customer_reference")
+  claimedAt   DateTime? @map("claimed_at") @db.Timestamptz(6)
   capturedAt  DateTime? @map("captured_at") @db.Timestamptz(6)
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
 
@@ -806,6 +833,40 @@ model OutboxEvent {
 
   @@index([occurredAt], map: "idx_outbox_occurred")
   @@map("outbox_events")
+}
+
+/// MGT-13 / UI-38: post-visit review inbox with a private recovery workflow.
+model Review {
+  id           String   @id @default(dbgenerated("rms_uuid_v7()")) @db.Uuid
+  branchId     String   @map("branch_id") @db.Uuid
+  orderId      String?  @map("order_id") @db.Uuid
+  guestId      String?  @map("guest_id") @db.Uuid
+  rating       Int
+  comment      String?
+  channel      String   @default("in_app")
+  status       String   @default("new")
+  recoveryNote String?  @map("recovery_note")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  branch Branch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  order  Order? @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  guest  Guest? @relation(fields: [guestId], references: [id], onDelete: SetNull)
+
+  @@index([branchId, createdAt(sort: Desc)])
+  @@map("reviews")
+}
+
+model OrgSetting {
+  orgId     String   @map("org_id") @db.Uuid
+  key       String
+  value     Json     @db.JsonB
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@id([orgId, key])
+  @@map("org_settings")
 }
 
 model AuditLog {

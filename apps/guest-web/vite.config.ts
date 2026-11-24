@@ -49,9 +49,25 @@ export default defineConfig({
     ],
   },
   server: {
-    proxy: { ...proxy, '/socket.io': { target: api, ws: true, changeOrigin: false } },
+    proxy: {
+      ...proxy,
+      '/socket.io': { target: api, ws: true, changeOrigin: false },
+      '/voice': {
+        target: process.env.RMS_VOICE_URL ?? 'http://127.0.0.1:3100',
+        ws: true,
+        changeOrigin: false,
+      },
+    },
   },
   preview: {
-    proxy: { ...proxy, '/socket.io': { target: api, ws: true, changeOrigin: false } },
+    proxy: {
+      ...proxy,
+      '/socket.io': { target: api, ws: true, changeOrigin: false },
+      '/voice': {
+        target: process.env.RMS_VOICE_URL ?? 'http://127.0.0.1:3100',
+        ws: true,
+        changeOrigin: false,
+      },
+    },
   },
 });

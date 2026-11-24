@@ -25,11 +25,24 @@ import { AdminMenuController, MenuController } from '../menu/menu.controller.js'
 import { QrController } from '../qr/qr.controller.js';
 import { OrderingController, StaffOrderingController } from '../ordering/ordering.controller.js';
 import { KdsController } from '../kds/kds.controller.js';
-import { FloorController } from '../floor/floor.controller.js';
-import { PaymentsController, StaffPaymentsController } from '../payments/payments.controller.js';
+import { AdminFloorController, FloorController } from '../floor/floor.controller.js';
+import {
+  AdminPaymentsController,
+  PaymentsController,
+  StaffPaymentsController,
+} from '../payments/payments.controller.js';
 import { PaymentWebhooksController } from '../payments/webhooks.controller.js';
 import { InternalController } from '../internal/internal.controller.js';
 import { TenancyController } from '../tenancy/tenancy.controller.js';
+import { InventoryController } from '../inventory/inventory.controller.js';
+import { ReservationsController } from '../reservations/reservations.controller.js';
+import { ReportsController } from '../reports/reports.controller.js';
+import { CrmController } from '../crm/crm.controller.js';
+import { SettingsController, GuestSettingsController } from '../settings/settings.controller.js';
+import { GuestReviewsController, ReviewsController } from '../reviews/reviews.controller.js';
+import { RecipesController } from '../recipes/recipes.controller.js';
+import { ProcurementController } from '../procurement/procurement.controller.js';
+import { StaffTimeclockController, StaffingController } from '../staffing/staffing.controller.js';
 
 const CONTROLLERS = [
   AuthController,
@@ -41,11 +54,25 @@ const CONTROLLERS = [
   StaffOrderingController,
   KdsController,
   FloorController,
+  AdminFloorController,
   PaymentsController,
   StaffPaymentsController,
+  AdminPaymentsController,
   PaymentWebhooksController,
   InternalController,
   TenancyController,
+  InventoryController,
+  ReservationsController,
+  ReportsController,
+  CrmController,
+  SettingsController,
+  GuestSettingsController,
+  GuestReviewsController,
+  ReviewsController,
+  RecipesController,
+  ProcurementController,
+  StaffingController,
+  StaffTimeclockController,
 ] as const;
 
 interface RouteInfo {

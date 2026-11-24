@@ -45,12 +45,16 @@ Idempotency-Key: 6f1c9b2e-...
 | POST | `/g/orders/{id}/pay/cash-claim` | Marks table as awaiting staff cash collection (offline fallback). |
 | POST | `/g/orders/{id}/tip` | Tip on captured payment → tip pool (MGT-07). |
 | GET | `/g/orders/{id}/receipt` | JSON receipt + `receipt_url` (PDF in object storage) (CUS-05). |
+| GET | `/g/orders/{id}/pay/options` | Active merchant QR methods + outstanding amount (ADR-009, CUS-04). |
+| POST | `/g/orders/{id}/pay/qr-claim` | `{ method_id, amount?, tip_amount?, customer_reference? }` → pending claim a waiter confirms (ADR-009). |
 
 ### Post-visit (CUS-05, CUS-07)
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/g/review-token` | One-time link token for review prompt (short TTL, single-use). |
+| POST | `/g/orders/{id}/review` | `{ rating: 1..5, comment? }` → one review per closed order (CUS-05, MGT-13). |
 | GET | `/g/loyalty?phone=+8801…` | Points + tier lookup, OTP-verified (CUS-07). |
+| GET | `/g/branch-info` | WiFi/rewards/games panel from org settings (CUS-03). |
 
 ## 2. Staff endpoints (`/s`, auth: JWT, RBAC via permission keys)
 
@@ -62,6 +66,8 @@ POST /s/orders
 ```
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/a/branches/{id}/menu` | Staff order screen reads the effective branch menu (`orders.create`). |
+| GET | `/a/branches/{id}/menu/items/{itemId}` | Item + modifier groups for staff order entry (`orders.create`). |
 | POST | `/s/orders/{id}/fire` | Fire all `pending` lines → KDS routing + KOT print (OPS-01/09). |
 | POST | `/s/orders/{id}/lines/{lineId}/void` | `{ reason }` — needs approval unless caller has `orders.void` (OPS-04). |
 | POST | `/s/orders/{id}/lines/{lineId}/comp` | Same flow, `comp` action. |
@@ -82,6 +88,9 @@ POST /s/orders
 | PATCH | `/s/tables/{id}` | `{ status }` transitions (available↔dirty↔blocked…). |
 | GET | `/s/shifts/current` / `POST /s/shifts/{id}/close` | Shift + cash reconciliation (OPS-08): body `{ counted_cash }` → variance. |
 | POST | `/s/orders/{id}/cash-collected` | Staff confirms cash received `{ amount }`; settles the order when fully paid. |
+| GET | `/s/payments/pending` | QR claims awaiting verification (ADR-009, A.2). |
+| POST | `/s/payments/{paymentId}/decide` | `{ decision: "confirm" \| "reject", amount?, note? }` → capture or reject the claim. |
+| GET/POST | `/s/timeclock` | Staff self-service clock in/out (MGT-06). |
 
 ## 3. Admin endpoints (`/a`, JWT ≥ manager; `owner`-only routes marked)
 
@@ -89,7 +98,8 @@ POST /s/orders
 |---|---|
 | Branches (MGT-10) | `GET/POST /a/branches`, `PATCH /a/branches/{id}` (incl. `voice_config`, persona), `GET /a/branches/{id}/switch` (re-scoped token, UI-35) |
 | Menu (MGT-16) | `POST /a/menu/items`, `PATCH /a/menu/items/{id}`, `PUT /a/branches/{id}/overrides/{itemId}` (price/86/availability count), `POST /a/menu/publish` (bumps `menu_version`) |
-| QR builder (MGT-16, UI-31) | `GET /a/branches/{id}/qr-sheet?format=pdf` — per-table QR print sheet |
+| QR builder (MGT-16, UI-31) | `GET /a/branches/{id}/qr-sheet?format=pdf` - per-table QR print sheet |
+| Payment QR (CUS-04, ADR-009) | `GET/PUT /a/branches/{id}/payment-methods` - merchant-owned bKash/Nagad/bank QR images |
 | Floor plan (MGT-04) | `PUT /a/branches/{id}/floor` — zones + table geometry in one transaction |
 | Inventory (MGT-02) | `GET /a/inventory?low=true`, `POST /a/inventory/adjust` (permission `inventory.adjust`), `POST /a/inventory/waste` |
 | Recipes (MGT-03) | `PUT /a/recipes/{itemId}` → recalculated plate cost + margin in response (UI-34) |
@@ -97,7 +107,8 @@ POST /s/orders
 | Reservations (MGT-05) | `GET/POST /a/reservations`, `PATCH /a/reservations/{id}` (status transitions) |
 | Staffing (MGT-06) | `PUT /a/schedules`, `GET /a/timeclock`, `POST /a/payroll/run` (owner; integration adapter) |
 | CRM & loyalty (MGT-11/12) | `GET /a/guests?segment=vip`, `GET /a/guests/{id}` (profile drawer payload, UI-37), `POST /a/loyalty/rules` |
-| Reports (MGT-09/17/18) | `GET /a/reports/sales?by=item\|hour\|branch`, `GET /a/reports/pnl?date=`, `POST /a/reports/custom` (async → job id + download URL), `GET /a/reports/voice-funnel` (UI-36) |
+| Reports (MGT-09/17/18) | `GET /a/reports/sales?by=item\|hour\|branch`, `GET /a/reports/pnl?date=`, `POST /a/reports/custom` (async → job id + download URL), `GET /a/reports/voice-funnel` (UI-36), `GET /a/reports/insights` (MGT-14) |
+| Reviews (MGT-13) | `GET /a/branches/{id}/reviews`, `PATCH /a/branches/{id}/reviews/{reviewId}` (status + recovery note) |
 | Settings (SCR-17) | `GET/PUT /a/settings/{key}`, `GET/PUT /a/rbac/roles/{id}/permissions` (matrix source, UI-32), `GET /a/integrations` |
 
 ## 4. Internal endpoints (`/i`, auth: service token, never proxied publicly)

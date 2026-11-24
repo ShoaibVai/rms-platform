@@ -8,12 +8,14 @@ Landscape-tablet, glanceable, offline-tolerant.
 - **Offline banner** (UI-26): pending-sync count when WAN down; bumps queue locally, replay idempotently (ADR-006)
 - **Expo view** (SCR-09): re-merges station tickets by order for plating; all-station bump with confirm
 
-## Implemented (Phase 4)
+## Implemented
 
 - Chef/expo sign-in, station filter (expo/grill/fry/cold), ticket board with 8/15-minute aging
+- **Expo consolidation**: items grouped by station inside each order, “Bump all”, per-line recall
+- **KOT reprint + print status** from the ticket header (queued/printed/failed)
+- New-ticket banner + optional two-tone sound (UI-24)
 - Per-line bump with optimistic "pending sync" state; offline bumps replay through the outbox and clear only when the server accepts
 - `/kds` socket snapshot + delta invalidation; allergy callouts are unmissable (red, uppercase)
-- Reprint/recall endpoints exist in the API; the board currently ships bump + snapshot. Expo merge view is the next slice.
 
 ## Running
 

@@ -33,22 +33,32 @@ Conventions:
 
 ## Implemented in Phase 2
 
-| Module     | Surface                                                                                                | Notes                                                                                                                     |
-| ---------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| `auth`     | `/s/auth/*`, `/s/me`, `/a/branches/:id/switch`                                                         | argon2id login, 15 min RS256 access token, rotating refresh with reuse detection, guest HMAC token, service token         |
-| `qr`       | `POST /g/session`                                                                                      | QR bootstrap through `rms_guest_session_lookup` (SECURITY DEFINER)                                                        |
-| `menu`     | `/g/menu*`, `/a/menu*`, `/a/branches/:id/overrides/*`, `/a/branches/:id/qr-sheet`                      | effective menu `menu_items ⨝ branch_menu_overrides`, ETag on `menu_version`, 86/reinstate events, SVG QR sheet            |
-| `ordering` | `/g/orders*`, `/s/orders*`, `/s/approvals*`, `/g/human-help`                                           | idempotent create, sold-out `409 + suggestions[]`, immutable line snapshots, daily `order_no`, fire/void/comp + approvals |
-| `kds`      | `/s/kds/*`                                                                                             | tickets snapshot, idempotent bump → `order.ready`, recall, reprint audit                                                  |
-| `floor`    | `/s/floor`, `/s/tables/:id`, `/s/shifts/*`                                                             | status FSM, open-order refs, cash variance on shift close                                                                 |
-| `payments` | `/g/orders/:id/pay/*`, `/g/orders/:id/receipt`, `/s/orders/:id/cash-collected`, `/webhooks/payments/*` | hosted-checkout adapters (stripe/razorpay/cash), signature-verified idempotent webhooks, split bill, tips                 |
-| `internal` | `/i/cart*`, `/i/menu/*`, `/i/human-help`                                                               | Redis-backed server-side cart, voice checkout (`channel: voice`)                                                          |
-| `tenancy`  | `/a/branches*`                                                                                         | branch create/update/list, re-scoped token switch (in `auth`)                                                             |
-| `events`   | Socket.IO `/guest /staff /kds /admin`                                                                  | outbox writer (zod-validated), interim relay (`OUTBOX_RELAY_IN_API`), stream emitter, replay via `last_event_id`          |
-| `audit`    | —                                                                                                      | append-only audit rows written inside the same transaction                                                                |
+| Module         | Surface                                                                                                | Notes                                                                                                                     |
+| -------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `auth`         | `/s/auth/*`, `/s/me`, `/a/branches/:id/switch`                                                         | argon2id login, 15 min RS256 access token, rotating refresh with reuse detection, guest HMAC token, service token         |
+| `qr`           | `POST /g/session`                                                                                      | QR bootstrap through `rms_guest_session_lookup` (SECURITY DEFINER)                                                        |
+| `menu`         | `/g/menu*`, `/a/menu*`, `/a/branches/:id/overrides/*`, `/a/branches/:id/qr-sheet`                      | effective menu `menu_items ⨝ branch_menu_overrides`, ETag on `menu_version`, 86/reinstate events, SVG QR sheet            |
+| `ordering`     | `/g/orders*`, `/s/orders*`, `/s/approvals*`, `/g/human-help`                                           | idempotent create, sold-out `409 + suggestions[]`, immutable line snapshots, daily `order_no`, fire/void/comp + approvals |
+| `kds`          | `/s/kds/*`                                                                                             | tickets snapshot, idempotent bump → `order.ready`, recall, reprint audit                                                  |
+| `floor`        | `/s/floor`, `/s/tables/:id`, `/s/shifts/*`                                                             | status FSM, open-order refs, cash variance on shift close                                                                 |
+| `payments`     | `/g/orders/:id/pay/*`, `/g/orders/:id/receipt`, `/s/orders/:id/cash-collected`, `/webhooks/payments/*` | hosted-checkout adapters (stripe/razorpay/cash), signature-verified idempotent webhooks, split bill, tips                 |
+| `internal`     | `/i/cart*`, `/i/menu/*`, `/i/human-help`                                                               | Redis-backed server-side cart, voice checkout (`channel: voice`)                                                          |
+| `tenancy`      | `/a/branches*`                                                                                         | branch create/update/list, re-scoped token switch (in `auth`)                                                             |
+| `inventory`    | `/a/branches/:id/inventory*`                                                                           | stock levels, adjustments, waste, movement ledger, low-stock events                                                       |
+| `recipes`      | `/a/recipes*`                                                                                          | ingredient lines, plate cost, margin, food-cost %                                                                         |
+| `procurement`  | `/a/suppliers`, `/a/branches/:id/purchase-orders*`                                                     | suppliers, POs, goods receipt → stock movements                                                                           |
+| `reservations` | `/a/branches/:id/reservations*`                                                                        | slot book, status transitions, SQL double-booking guard                                                                   |
+| `crm`          | `/a/guests*`                                                                                           | guest profiles, segments, spend history, loyalty ledger                                                                   |
+| `reviews`      | `/g/orders/:id/review`, `/a/branches/:id/reviews*`                                                     | one-tap reviews, unified inbox, recovery notes                                                                            |
+| `reports`      | `/a/branches/:id/reports/*`                                                                            | sales by item/hour/station, voice funnel, heuristic insights                                                              |
+| `staffing`     | `/a/staff`, `/a/branches/:id/schedule                                                                  | timeclock                                                                                                                 | payroll*`, `/s/timeclock` | schedules, time clock, payroll hours/tips preview |
+| `settings`     | `/a/settings*`, `/a/rbac/*`, `/a/integrations`, `/g/branch-info`                                       | RBAC matrix, org settings, integration status, in-waiting info                                                            |
+| `events`       | Socket.IO `/guest /staff /kds /admin`                                                                  | outbox writer (zod-validated), interim relay (`OUTBOX_RELAY_IN_API`), stream emitter, replay via `last_event_id`          |
+| `audit`        | -                                                                                                      | append-only audit rows written inside the same transaction                                                                |
 
-Not yet implemented (later phases): `reservations`, `inventory`, `recipes`, `procurement`,
-`crm`, `staffing`, `reports`. Their tables and contracts already exist.
+All API modules listed above are implemented. The Stripe/Razorpay adapters remain as
+disabled gateway stubs per ADR-009; the shipped settlement path is the merchant QR +
+staff confirmation.
 
 Run:
 

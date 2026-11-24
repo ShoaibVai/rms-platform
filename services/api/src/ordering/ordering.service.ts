@@ -866,6 +866,7 @@ export class OrderingService {
     id: string;
     branchId: string;
     tableId: string | null;
+    orderNo: string;
     total: PrismaNs.Decimal;
     currency: string;
     status: string;
@@ -876,6 +877,7 @@ export class OrderingService {
         id: true,
         branchId: true,
         tableId: true,
+        orderNo: true,
         total: true,
         currency: true,
         status: true,

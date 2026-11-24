@@ -4,11 +4,16 @@ Engineered architecture for the platform specified in **RMS Feature & UI Specifi
 
 > Spec feature IDs (`CUS-*`, `OPS-*`, `MGT-*`, `TEC-*`, `UI-*`, `SCR-*`) are cited throughout so every architectural element traces back to a requirement.
 
-> **Implementation status (2026-11-23):** Phases 1–4 are implemented and green —
-> `pnpm verify`, `db:lint-rls`, `db:parity:local`, integration, security and the
-> Playwright smoke (`pnpm test:e2e`). The four PWAs live in `apps/*`, the shared
-> component/protocol layer in `packages/ui-kit`. Admin is a working slice (branches,
-> menu overrides, publish, QR sheet); the remaining SCR-10…17 screens are additive.
+> **Implementation status (2026-11-23):** Phases 1–4 plus the P0/P1 feature completion
+> pass are implemented and green — `pnpm verify`, `db:lint-rls`, `db:parity:local`,
+> unit/contract/integration/security and the Playwright smoke (`pnpm test:e2e`).
+> The four PWAs live in `apps/*`; the shared component/protocol layer in
+> `packages/ui-kit`. Admin now covers dashboard, menu/QR, inventory, recipes,
+> purchasing, floor plan, reservations, reports/insights, CRM/loyalty, reviews,
+> settings/RBAC, staffing and merchant payment QR. Guest includes the voice waiter,
+> merchant-QR payment/split/tip, receipts and reviews. Staff includes order taking and
+> QR claim verification; KDS includes expo consolidation and reprint. Stripe/Razorpay
+> remain disabled gateway stubs (ADR-009); settlement is the restaurant's own QR.
 
 ## Architecture at a glance
 

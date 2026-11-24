@@ -1,4 +1,4 @@
-import type { KdsTicket, KdsTicketsResponse } from '@rms/shared-types';
+import type { KdsReprintResponse, KdsTicket, KdsTicketsResponse } from '@rms/shared-types';
 import {
   AllergyCallout,
   Badge,
@@ -12,7 +12,7 @@ import {
   useOutboxFlush,
 } from '@rms/ui-kit';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { api, outbox } from '../api.js';
 import type { StaffSession } from '../auth.js';
 
@@ -25,6 +25,7 @@ export function BoardScreen({ session }: { session: StaffSession }): JSX.Element
   const [station, setStation] = useState<Station>('expo');
   const [bumped, setBumped] = useState<Set<string>>(new Set());
   const [message, setMessage] = useState<string | null>(null);
+  const [reprint, setReprint] = useState<Record<string, string>>({});
 
   const tickets = useQuery({
     queryKey: ['tickets', station],
@@ -60,7 +61,7 @@ export function BoardScreen({ session }: { session: StaffSession }): JSX.Element
           path: `/s/kds/lines/${lineId}/bump`,
           label: 'Bump line',
         });
-        setMessage('Offline — bump queued and will replay.');
+        setMessage('Offline - bump queued and will replay.');
       } else {
         await api.post(`/s/kds/lines/${lineId}/bump`);
       }
@@ -72,6 +73,40 @@ export function BoardScreen({ session }: { session: StaffSession }): JSX.Element
         return next;
       });
       setMessage(problemText(caught));
+    }
+  };
+
+  const recall = async (ticket: KdsTicket, lineId: string): Promise<void> => {
+    setMessage(null);
+    try {
+      await api.post(`/s/kds/tickets/${ticket.order_id}/recall`, { line_ids: [lineId] });
+      setMessage(`Recalled ${ticket.order_no}.`);
+      await queryClient.invalidateQueries({ queryKey: ['tickets'] });
+    } catch (caught) {
+      setMessage(problemText(caught));
+    }
+  };
+
+  const reprintTicket = async (ticket: KdsTicket): Promise<void> => {
+    setMessage(null);
+    try {
+      const result = await api.post<KdsReprintResponse>(
+        `/s/kds/tickets/${ticket.order_id}/reprint`,
+      );
+      setReprint((current) => ({ ...current, [ticket.order_id]: result.status }));
+      setMessage(`Reprint ${result.status} · ${ticket.order_no}.`);
+    } catch (caught) {
+      setMessage(problemText(caught));
+    }
+  };
+
+  const bumpAll = async (ticket: KdsTicket): Promise<void> => {
+    const pending = ticket.items.filter(
+      (item) => item.status !== 'ready' && !bumped.has(item.line_id),
+    );
+    for (const item of pending) {
+      // Sequential: the bump endpoint is idempotent and remaps the order status.
+      await bump(item.line_id);
     }
   };
 
@@ -128,8 +163,13 @@ export function BoardScreen({ session }: { session: StaffSession }): JSX.Element
             <TicketColumn
               key={ticket.order_id}
               ticket={ticket}
+              station={station}
               bumped={bumped}
+              reprintStatus={reprint[ticket.order_id]}
               onBump={(lineId) => void bump(lineId)}
+              onBumpAll={() => void bumpAll(ticket)}
+              onRecall={(lineId) => void recall(ticket, lineId)}
+              onReprint={() => void reprintTicket(ticket)}
               onClickTicket={() => setMessage(`Ticket ${ticket.order_no}`)}
             />
           ))}
@@ -141,17 +181,40 @@ export function BoardScreen({ session }: { session: StaffSession }): JSX.Element
 
 function TicketColumn({
   ticket,
+  station,
   bumped,
+  reprintStatus,
   onBump,
+  onBumpAll,
+  onRecall,
+  onReprint,
   onClickTicket,
 }: {
   ticket: KdsTicket;
+  station: Station;
   bumped: Set<string>;
+  reprintStatus: string | undefined;
   onBump: (lineId: string) => void;
+  onBumpAll: () => void;
+  onRecall: (lineId: string) => void;
+  onReprint: () => void;
   onClickTicket: () => void;
 }): JSX.Element {
   const minutes = ticket.fired_at ? (Date.now() - new Date(ticket.fired_at).getTime()) / 60_000 : 0;
   const tone = minutes >= 15 ? 'late' : minutes >= 8 ? 'warn' : '';
+  const groups = useMemo(() => {
+    if (station !== 'expo') return [{ station, items: ticket.items }];
+    const byStation = new Map<string, KdsTicket['items']>();
+    for (const item of ticket.items) {
+      const list = byStation.get(item.station) ?? [];
+      list.push(item);
+      byStation.set(item.station, list);
+    }
+    return [...byStation.entries()].map(([name, items]) => ({ station: name, items }));
+  }, [station, ticket.items]);
+  const pendingCount = ticket.items.filter(
+    (item) => item.status !== 'ready' && !bumped.has(item.line_id),
+  ).length;
 
   return (
     <Card
@@ -172,36 +235,86 @@ function TicketColumn({
 
       {ticket.allergy_flags.length > 0 ? <AllergyCallout flags={ticket.allergy_flags} /> : null}
 
-      <ul className="m-0 list-none space-y-1 p-0">
-        {ticket.items.map((item) => {
-          const done = item.status === 'ready' || bumped.has(item.line_id);
-          return (
-            <li key={item.line_id} className="rms-ticket-line items-center justify-between gap-2">
-              <div className="min-w-0">
-                <p className="m-0 truncate text-sm font-semibold">
-                  {item.qty} × {item.name}
-                </p>
-                <p className="m-0 text-[0.7rem] uppercase tracking-wide text-muted">
-                  {item.station}
-                </p>
-                {item.notes ? <p className="m-0 text-xs text-warn">“{item.notes}”</p> : null}
-                {item.allergy_callout ? (
-                  <p className="m-0 text-[0.7rem] font-bold text-danger">{item.allergy_callout}</p>
-                ) : null}
-              </div>
-              <button
-                type="button"
-                className="bump-btn"
-                disabled={done}
-                onClick={() => onBump(item.line_id)}
-                aria-label={`Bump ${item.name}`}
-              >
-                {done ? '✓' : 'Bump'}
-              </button>
-            </li>
-          );
-        })}
-      </ul>
+      <div className="flex flex-wrap gap-1">
+        <button
+          type="button"
+          className="kds-action"
+          disabled={pendingCount === 0}
+          onClick={onBumpAll}
+        >
+          Bump all ({pendingCount})
+        </button>
+        <button type="button" className="kds-action" onClick={onReprint}>
+          Reprint
+        </button>
+        {reprintStatus ? (
+          <Badge tone={reprintStatus === 'failed' ? 'danger' : 'ok'}>print {reprintStatus}</Badge>
+        ) : null}
+      </div>
+
+      <div className="space-y-2">
+        {groups.map((group) => (
+          <div key={group.station} className="space-y-1">
+            {station === 'expo' ? (
+              <p className="m-0 text-[0.65rem] font-bold uppercase tracking-[0.2em] text-muted">
+                {group.station}
+              </p>
+            ) : null}
+            <ul className="m-0 list-none space-y-1 p-0">
+              {group.items.map((item) => {
+                const done = item.status === 'ready' || bumped.has(item.line_id);
+                return (
+                  <li
+                    key={item.line_id}
+                    className="rms-ticket-line items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="m-0 truncate text-sm font-semibold">
+                        {item.qty} × {item.name}
+                      </p>
+                      <p className="m-0 text-[0.7rem] uppercase tracking-wide text-muted">
+                        {item.station}
+                      </p>
+                      {item.notes ? <p className="m-0 text-xs text-warn">“{item.notes}”</p> : null}
+                      {item.allergy_callout ? (
+                        <p className="m-0 text-[0.7rem] font-bold text-danger">
+                          {item.allergy_callout}
+                        </p>
+                      ) : null}
+                    </div>
+                    <div className="flex shrink-0 gap-1">
+                      {done ? (
+                        <>
+                          <button type="button" className="bump-btn" disabled aria-label="Done">
+                            ✓
+                          </button>
+                          <button
+                            type="button"
+                            className="recall-btn"
+                            onClick={() => onRecall(item.line_id)}
+                            aria-label={`Recall ${item.name}`}
+                          >
+                            Recall
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="bump-btn"
+                          onClick={() => onBump(item.line_id)}
+                          aria-label={`Bump ${item.name}`}
+                        >
+                          Bump
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ))}
+      </div>
 
       {bumped.size > 0 ? <Badge tone="warn">{bumped.size} pending sync</Badge> : null}
     </Card>

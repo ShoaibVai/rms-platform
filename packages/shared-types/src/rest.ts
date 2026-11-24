@@ -67,6 +67,18 @@ export const guestSessionResponseSchema = z.object({
 });
 export type GuestSessionResponse = z.infer<typeof guestSessionResponseSchema>;
 
+/** CUS-03: in-waiting panel (WiFi, rewards) configured in admin settings. */
+export const guestBranchInfoSchema = z.object({
+  wifi_ssid: z.string().nullable(),
+  wifi_password: z.string().nullable(),
+  rewards_note: z.string().nullable(),
+  games_enabled: z.boolean(),
+  persona_name: z.string().nullable(),
+  persona_avatar_url: z.string().url().nullable(),
+  greeting: z.string().nullable(),
+});
+export type GuestBranchInfo = z.infer<typeof guestBranchInfoSchema>;
+
 export const menuItemSchema = z.object({
   id: uuidSchema,
   category_id: uuidSchema,
@@ -244,6 +256,44 @@ export const tipRequestSchema = z.object({
 });
 export type TipRequest = z.infer<typeof tipRequestSchema>;
 
+// ---- Merchant QR payment (A.2, CUS-04) - no gateway ------------------------
+/** The restaurant uploads its own bKash/Nagad/bank QR; the guest scans and claims. */
+export const paymentQrMethodSchema = z.object({
+  id: uuidSchema,
+  label: z.string(),
+  account_name: z.string().nullable(),
+  account_number: z.string().nullable(),
+  note: z.string().nullable(),
+  qr_image: z.string().min(1),
+});
+export type PaymentQrMethod = z.infer<typeof paymentQrMethodSchema>;
+
+export const paymentQrOptionsResponseSchema = z.object({
+  order_id: uuidSchema,
+  amount: moneySchema,
+  currency: currencySchema,
+  reference: z.string(),
+  methods: z.array(paymentQrMethodSchema),
+});
+export type PaymentQrOptionsResponse = z.infer<typeof paymentQrOptionsResponseSchema>;
+
+export const paymentQrClaimRequestSchema = z.object({
+  method_id: uuidSchema,
+  /** Equal-split share; defaults to the whole outstanding amount. */
+  amount: moneySchema.optional(),
+  tip_amount: moneySchema.optional(),
+  customer_reference: z.string().max(120).optional(),
+});
+export type PaymentQrClaimRequest = z.infer<typeof paymentQrClaimRequestSchema>;
+
+export const paymentQrClaimResponseSchema = z.object({
+  payment_id: uuidSchema,
+  status: z.literal('pending'),
+  amount: moneySchema,
+  tip_amount: moneySchema,
+});
+export type PaymentQrClaimResponse = z.infer<typeof paymentQrClaimResponseSchema>;
+
 export const receiptPaymentSchema = z.object({
   payment_id: uuidSchema,
   provider: z.string(),
@@ -276,6 +326,35 @@ export const loyaltyLookupResponseSchema = z.object({
   tier: z.enum(['bronze', 'silver', 'gold']),
 });
 export type LoyaltyLookupResponse = z.infer<typeof loyaltyLookupResponseSchema>;
+
+// ---- Post-visit reviews (CUS-05, MGT-13, UI-38) ---------------------------
+export const reviewCreateRequestSchema = z.object({
+  rating: z.number().int().min(1).max(5),
+  comment: z.string().max(2_000).optional(),
+});
+export type ReviewCreateRequest = z.infer<typeof reviewCreateRequestSchema>;
+
+export const reviewSchema = z.object({
+  id: uuidSchema,
+  branch_id: uuidSchema,
+  order_id: uuidSchema.nullable(),
+  order_no: z.string().nullable(),
+  guest_id: uuidSchema.nullable(),
+  guest_name: z.string().nullable(),
+  rating: z.number().int().min(1).max(5),
+  comment: z.string().nullable(),
+  channel: z.enum(['in_app', 'google', 'yelp', 'tripadvisor']),
+  status: z.enum(['new', 'replied', 'recovered', 'closed']),
+  recovery_note: z.string().nullable(),
+  created_at: isoDateTimeSchema,
+});
+export type Review = z.infer<typeof reviewSchema>;
+
+export const reviewUpdateRequestSchema = z.object({
+  status: z.enum(['new', 'replied', 'recovered', 'closed']).optional(),
+  recovery_note: z.string().max(2_000).nullable().optional(),
+});
+export type ReviewUpdateRequest = z.infer<typeof reviewUpdateRequestSchema>;
 
 // ---------------------------------------------------------------------------
 // Internal surface (/i)

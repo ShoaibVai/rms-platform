@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { Prisma as PrismaNs } from '@prisma/client';
@@ -249,6 +250,162 @@ export class FloorService {
       select: { id: true, label: true },
     });
     return table;
+  }
+
+  /** MGT-04: replace a branch's zones/tables atomically (SCR-12, UI-30). */
+  async replaceFloorPlan(input: {
+    orgId: string;
+    branchId: string;
+    staffId: string;
+    zones: Array<{
+      id?: string;
+      name: string;
+      sort: number;
+      tables: Array<{
+        id?: string;
+        label: string;
+        seats: number;
+        shape: 'square' | 'round' | 'rect';
+        x: number;
+        y: number;
+      }>;
+    }>;
+  }): Promise<FloorResponseType> {
+    try {
+      await this.tenant.transactionFor(
+        { orgId: input.orgId, branchIds: [input.branchId] },
+        async (tx) => {
+          const [existingZones, existingTables] = await Promise.all([
+            tx.floorZone.findMany({ where: { branchId: input.branchId } }),
+            tx.restaurantTable.findMany({ where: { branchId: input.branchId } }),
+          ]);
+
+          const keptTableIds = new Set(
+            input.zones
+              .flatMap((zone) => zone.tables.map((table) => table.id))
+              .filter((id): id is string => Boolean(id)),
+          );
+          const removedTables = existingTables.filter((table) => !keptTableIds.has(table.id));
+          if (removedTables.length > 0) {
+            const ids = removedTables.map((table) => table.id);
+            const [openOrder, reservation] = await Promise.all([
+              tx.order.findFirst({
+                where: { tableId: { in: ids }, status: { in: OPEN_ORDER_STATUSES } },
+                select: { orderNo: true },
+              }),
+              tx.reservation.findFirst({
+                where: {
+                  tableId: { in: ids },
+                  status: { in: ['pending', 'confirmed', 'seated'] },
+                },
+                select: { id: true },
+              }),
+            ]);
+            if (openOrder) {
+              throw conflict(
+                'table-in-use',
+                'Table has an open order',
+                `Close order ${openOrder.orderNo} before removing its table.`,
+              );
+            }
+            if (reservation) {
+              throw conflict(
+                'table-reserved',
+                'Table has a reservation',
+                'Cancel or move the reservation before removing the table.',
+              );
+            }
+            await tx.restaurantTable.deleteMany({ where: { id: { in: ids } } });
+          }
+
+          const keptZoneIds = new Set(
+            input.zones.map((zone) => zone.id).filter((id): id is string => Boolean(id)),
+          );
+          const removedZones = existingZones.filter((zone) => !keptZoneIds.has(zone.id));
+          if (removedZones.length > 0) {
+            await tx.floorZone.deleteMany({
+              where: { id: { in: removedZones.map((zone) => zone.id) } },
+            });
+          }
+
+          const existingZoneIds = new Set(existingZones.map((zone) => zone.id));
+          for (const zone of input.zones) {
+            let zoneId: string;
+            if (zone.id && existingZoneIds.has(zone.id)) {
+              await tx.floorZone.update({
+                where: { id: zone.id },
+                data: { name: zone.name, sort: zone.sort },
+              });
+              zoneId = zone.id;
+            } else {
+              const created = await tx.floorZone.create({
+                data: { branchId: input.branchId, name: zone.name, sort: zone.sort },
+              });
+              zoneId = created.id;
+            }
+
+            for (const table of zone.tables) {
+              const existing = existingTables.find((row) => row.id === table.id);
+              if (existing) {
+                await tx.restaurantTable.update({
+                  where: { id: existing.id },
+                  data: {
+                    zoneId,
+                    label: table.label,
+                    seats: table.seats,
+                    shape: table.shape,
+                    x: table.x,
+                    y: table.y,
+                  },
+                });
+              } else {
+                await tx.restaurantTable.create({
+                  data: {
+                    branchId: input.branchId,
+                    zoneId,
+                    label: table.label,
+                    seats: table.seats,
+                    shape: table.shape,
+                    x: table.x,
+                    y: table.y,
+                    qrToken: `qr-${randomUUID()}`,
+                  },
+                });
+              }
+            }
+          }
+
+          await this.audit.record(tx, {
+            orgId: input.orgId,
+            branchId: input.branchId,
+            actorId: input.staffId,
+            actorRole: 'manager',
+            action: 'floor.plan_updated',
+            entity: 'branches',
+            entityId: input.branchId,
+            after: {
+              zones: input.zones.length,
+              tables: input.zones.reduce((sum, zone) => sum + zone.tables.length, 0),
+            },
+          });
+        },
+      );
+    } catch (error) {
+      if (
+        typeof error === 'object' &&
+        error !== null &&
+        'code' in error &&
+        (error as { code?: string }).code === 'P2002'
+      ) {
+        throw conflict(
+          'duplicate-table-label',
+          'Two tables share a label',
+          'Table labels must be unique within a branch.',
+        );
+      }
+      throw error;
+    }
+    return this.getFloor(input.orgId, input.branchId);
   }
 
   async currentShift(orgId: string, branchId: string, staffId: string): Promise<Shift | null> {

@@ -448,8 +448,25 @@ CREATE TABLE human_help_requests (           -- CUS-09 "Ask for a Human"
 );
 
 -- ---------------------------------------------------------------------------
--- 8. PAYMENTS & BILL SPLIT (CUS-04, TEC-03) — no PAN storage (ADR-007)
+-- 8. PAYMENTS & BILL SPLIT (CUS-04, TEC-03) - no PAN storage (ADR-007)
 -- ---------------------------------------------------------------------------
+-- Merchant-owned payment QR codes (no gateway): the guest scans the restaurant's
+-- bKash/Nagad/bank QR and staff confirms receipt (A.2, CUS-04).
+CREATE TABLE branch_payment_methods (
+    id             uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
+    branch_id      uuid NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+    label          text NOT NULL,                    -- "bKash", "Nagad", "City Bank"
+    account_name   text,
+    account_number text,
+    note           text,                             -- instructions shown to the guest
+    qr_image       text NOT NULL,                    -- data URL, <= 96 KB
+    is_active      boolean NOT NULL DEFAULT true,
+    sort           int NOT NULL DEFAULT 0,
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    updated_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_branch_payment_methods_branch ON branch_payment_methods (branch_id, sort);
+
 CREATE TABLE payments (
     id           uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
     order_id     uuid NOT NULL REFERENCES orders(id),
@@ -462,6 +479,8 @@ CREATE TABLE payments (
     status       text NOT NULL DEFAULT 'pending'
                  CHECK (status IN ('pending','authorized','captured','failed','refunded')),
     receipt_url  text,
+    customer_reference text,                  -- QR claim: guest-supplied txn id/note
+    claimed_at   timestamptz,                 -- when the guest said "I paid"
     captured_at  timestamptz,
     created_at   timestamptz NOT NULL DEFAULT now(),
     UNIQUE (provider, provider_ref)
@@ -566,6 +585,32 @@ CREATE TABLE voice_turns (
 -- ---------------------------------------------------------------------------
 -- 11. PLATFORM: OUTBOX, AUDIT (TEC-08, TEC-09)
 -- ---------------------------------------------------------------------------
+CREATE TABLE reviews (                      -- MGT-13 / UI-38: post-visit inbox + recovery
+    id            uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
+    branch_id     uuid NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+    order_id      uuid REFERENCES orders(id) ON DELETE SET NULL,
+    guest_id      uuid REFERENCES guests(id) ON DELETE SET NULL,
+    rating        int NOT NULL CHECK (rating BETWEEN 1 AND 5),
+    comment       text,
+    channel       text NOT NULL DEFAULT 'in_app'
+                  CHECK (channel IN ('in_app','google','yelp','tripadvisor')),
+    status        text NOT NULL DEFAULT 'new'
+                  CHECK (status IN ('new','replied','recovered','closed')),
+    recovery_note text,
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    updated_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX idx_reviews_order ON reviews(order_id) WHERE order_id IS NOT NULL;
+CREATE INDEX idx_reviews_branch_created ON reviews(branch_id, created_at DESC);
+
+CREATE TABLE org_settings (                 -- SCR-17: typed settings behind /a/settings
+    org_id     uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    key        text NOT NULL,
+    value      jsonb NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (org_id, key)
+);
+
 CREATE TABLE outbox_events (                 -- transactional outbox (ADR-003)
     id             bigserial PRIMARY KEY,
     branch_id      uuid,
@@ -686,6 +731,16 @@ CREATE POLICY audit_logs_tenant_scope ON audit_logs
     USING (org_id = rms_current_org_id())
     WITH CHECK (org_id = rms_current_org_id());
 
+ALTER TABLE org_settings ENABLE ROW LEVEL SECURITY;
+CREATE POLICY org_settings_tenant_scope ON org_settings
+    USING (org_id = rms_current_org_id())
+    WITH CHECK (org_id = rms_current_org_id());
+
+ALTER TABLE reviews ENABLE ROW LEVEL SECURITY;
+CREATE POLICY reviews_tenant_scope ON reviews
+    USING (branch_id = ANY (rms_current_branch_ids()))
+    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
+
 -- --- Branch-scoped tables ---------------------------------------------------
 ALTER TABLE floor_zones ENABLE ROW LEVEL SECURITY;
 CREATE POLICY floor_zones_tenant_scope ON floor_zones
@@ -704,6 +759,11 @@ CREATE POLICY guest_sessions_tenant_scope ON guest_sessions
 
 ALTER TABLE branch_menu_overrides ENABLE ROW LEVEL SECURITY;
 CREATE POLICY branch_menu_overrides_tenant_scope ON branch_menu_overrides
+    USING (branch_id = ANY (rms_current_branch_ids()))
+    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
+
+ALTER TABLE branch_payment_methods ENABLE ROW LEVEL SECURITY;
+CREATE POLICY branch_payment_methods_tenant_scope ON branch_payment_methods
     USING (branch_id = ANY (rms_current_branch_ids()))
     WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
 

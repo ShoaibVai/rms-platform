@@ -41,3 +41,27 @@ body {
   opacity: 0.45;
   cursor: default;
 }
+
+.kds-action,
+.recall-btn {
+  min-height: 2rem;
+  padding: 0.2rem 0.6rem;
+  border-radius: 8px;
+  border: 1px solid var(--rms-line);
+  background: transparent;
+  color: var(--rms-muted);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.kds-action:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.recall-btn:hover {
+  border-color: var(--rms-warn);
+  color: var(--rms-warn);
+}

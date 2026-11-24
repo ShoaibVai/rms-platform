@@ -93,7 +93,7 @@ export const PAYMENT_METHODS = ['card', 'upi_qr', 'wallet', 'cash'] as const;
 export const paymentMethodSchema = z.enum(PAYMENT_METHODS);
 export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
 
-export const PAYMENT_PROVIDERS = ['stripe', 'razorpay', 'cash'] as const;
+export const PAYMENT_PROVIDERS = ['stripe', 'razorpay', 'cash', 'qr'] as const;
 export const paymentProviderSchema = z.enum(PAYMENT_PROVIDERS);
 export type PaymentProviderName = (typeof PAYMENT_PROVIDERS)[number];
 

@@ -7,7 +7,7 @@
  * internal surface.
  */
 import { z } from 'zod';
-import { localeSchema, uuidSchema } from './primitives.js';
+import { localeSchema, moneySchema, uuidSchema } from './primitives.js';
 
 /** Where nginx proxies the voice stream (`infra/nginx/nginx.conf`). */
 export const VOICE_STREAM_PATH = '/voice/stream';
@@ -77,6 +77,13 @@ export const voiceClientFrameSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('turn.end') }),
   z.object({ type: z.literal('barge_in') }),
   z.object({ type: z.literal('text.input'), text: z.string().min(1).max(1_000) }),
+  /** UI-13: the allergy chips write straight to the server-side cart filters. */
+  z.object({
+    type: z.literal('filters.set'),
+    allergens: z.array(z.string().min(1).max(80)).max(20),
+  }),
+  /** Deterministic checkout button; bypasses the LLM. */
+  z.object({ type: z.literal('checkout') }),
   z.object({ type: z.literal('session.close') }),
 ]);
 export type VoiceClientFrame = z.infer<typeof voiceClientFrameSchema>;
@@ -101,6 +108,14 @@ export const voiceServerFrameSchema = z.discriminatedUnion('type', [
     persona: voicePersonaSchema,
     greeting: z.string(),
     menu_version: z.number().int().positive(),
+    /** Effective adapters; a `fake` TTS must not be played as audio. */
+    providers: z
+      .object({
+        stt: z.string(),
+        llm: z.string(),
+        tts: z.string(),
+      })
+      .optional(),
   }),
   z.object({ type: z.literal('agent.state'), state: voiceFsmStateSchema }),
   z.object({
@@ -114,6 +129,14 @@ export const voiceServerFrameSchema = z.discriminatedUnion('type', [
     confidence: z.number().min(0).max(1).nullable(),
   }),
   z.object({ type: z.literal('cart.delta'), cart: z.unknown() }),
+  z.object({
+    type: z.literal('order.created'),
+    order: z.object({
+      id: uuidSchema,
+      order_no: z.string(),
+      total: moneySchema,
+    }),
+  }),
   z.object({
     type: z.literal('menu.item_sold_out'),
     menu_item_id: uuidSchema,

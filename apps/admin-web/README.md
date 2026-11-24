@@ -4,19 +4,23 @@
 - **Screens**: dashboard KPIs + live floor/KDS widget (WS `branch:{id}`, `kpi.tick`), menu & QR builder, floor-plan editor (drag-drop canvas persisting to `PUT /a/branches/{id}/floor`), inventory/recipes, staff scheduling, reports (charts, heatmap, voice funnel UI-36), CRM drawer (UI-37), review inbox (UI-38), RBAC matrix (UI-32), branch switcher (UI-35)
 - **Reports**: long builds poll `POST /a/reports/custom` job status; downloads served from object storage
 
-## Implemented (Phase 4 slice)
+## Implemented
 
-- Dashboard: branch identity, menu/availability counts, tax & service rates, live `/admin` event counter, menu-by-station chart (Recharts)
-- Menu: TanStack Table over `GET /a/menu/items`, effective branch prices from `/a/branches/{id}/menu`, per-item override editor (price, 86, hidden, count), publish (`menu_version` bump)
+- Dashboard: branch identity, menu/availability counts, live floor + kitchen snapshot, today's sales, live `/admin` event counter, menu-by-station chart
+- Menu: TanStack Table over `GET /a/menu/items`, effective branch prices, per-item override editor (price, 86, hidden, count), publish
+- **Inventory**: stock levels, low-stock filter, adjustments/waste, movement ledger
+- **Recipes**: ingredient lines, yield, plate cost, margin, food-cost %
+- **Purchasing**: suppliers, purchase orders, goods receipt → stock
+- **Floor plan editor**: drag tables on a grid, zones, seats/shapes, blocked while an order/reservation is open
+- **Reservations**: day book, create/status transitions, double-booking error
+- **Reports**: sales by item/hour/station, busy-hour heatmap, CSV export, voice funnel, heuristic AI insights
+- **Guests & loyalty**: segments, spend history, notes, points adjustment, recent orders
+- **Review inbox**: star ratings, private recovery notes and status workflow
+- **Settings**: RBAC matrix, JSON org settings, integration status
+- **Staffing**: weekly schedule, time clock, payroll hours/tips preview + CSV
+- **Payments**: upload merchant bKash/Nagad/bank QR images per branch (ADR-009)
 - QR sheet: per-table URLs from `GET /a/branches/{id}/qr-sheet` with copy-to-clipboard
 - Branch switcher uses `GET /a/branches/{id}/switch` (re-scoped token, UI-35), not re-login
-
-## Not yet built
-
-Floor-plan editor, inventory/recipes/procurement, staffing/payroll, reports (PnL, heatmap,
-voice funnel), CRM drawer, review inbox, RBAC matrix, settings/integrations. Their API
-contracts exist in `packages/shared-types`; the routes are not implemented in `services/api`
-yet, so building the screens now would require inventing endpoints. That is Phase 5 scope.
 
 ## Running
 

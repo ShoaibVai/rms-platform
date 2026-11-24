@@ -1,7 +1,7 @@
-import type { MenuItem, MenuResponse } from '@rms/shared-types';
+import type { GuestBranchInfo, MenuItem, MenuResponse } from '@rms/shared-types';
 import { Badge, Button, ErrorState, Skeleton, formatMoney, pickI18n, t } from '@rms/ui-kit';
 import { useQuery } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { api } from '../api.js';
 import { useCart, type CartLine } from '../cart.js';
 import type { GuestSession } from '../session.js';
@@ -11,18 +11,25 @@ export function MenuScreen({
   locale,
   onOpenItem,
   onOpenCart,
+  onVoice,
   cartCount,
 }: {
   session: GuestSession;
   locale: 'en' | 'bn';
   onOpenItem: (id: string) => void;
   onOpenCart: () => void;
+  onVoice: () => void;
   cartCount: number;
 }): JSX.Element {
   const menu = useQuery({
     queryKey: ['menu', session.branch.id],
     queryFn: () => api.get<MenuResponse>('/g/menu'),
     staleTime: 60_000,
+  });
+  const info = useQuery({
+    queryKey: ['branch-info', session.branch.id],
+    queryFn: () => api.get<GuestBranchInfo>('/g/branch-info'),
+    staleTime: 300_000,
   });
 
   if (menu.isPending) {
@@ -51,28 +58,67 @@ export function MenuScreen({
         <Badge tone="ok">v{menu.data.menu_version}</Badge>
       </div>
 
-      {categories.map((category) => {
-        const items = menu.data.items.filter((item) => item.category_id === category.id);
-        if (items.length === 0) return null;
-        return (
-          <section key={category.id} className="space-y-3">
-            <h2 className="m-0 text-sm uppercase tracking-[0.18em] text-muted">
-              {pickI18n(category.name, locale)}
-            </h2>
-            <div className="menu-grid">
-              {items.map((item) => (
-                <DishTile
-                  key={item.id}
-                  item={item}
-                  locale={locale}
-                  currency={session.branch.currency}
-                  onOpen={() => onOpenItem(item.id)}
-                />
-              ))}
-            </div>
-          </section>
-        );
-      })}
+      {info.data?.persona_name ? (
+        <section className="flex flex-wrap items-center gap-3 rounded-xl border border-line p-3">
+          <div className="flex h-12 w-12 items-center justify-center overflow-hidden rounded-full border border-line bg-[var(--rms-surface)] text-lg">
+            {info.data.persona_avatar_url ? (
+              <img
+                src={info.data.persona_avatar_url}
+                alt=""
+                className="h-full w-full object-cover"
+              />
+            ) : (
+              <span aria-hidden="true">{info.data.persona_name.slice(0, 1)}</span>
+            )}
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="m-0 text-xs uppercase tracking-[0.2em] text-muted">
+              {session.branch.name}
+            </p>
+            <p className="m-0 text-sm">
+              <strong>{info.data.persona_name}</strong>{' '}
+              {info.data.greeting ?? 'is ready to take your order.'}
+            </p>
+          </div>
+          <div className="flex gap-2">
+            <Button variant="ghost" onClick={onVoice}>
+              Talk to {info.data.persona_name}
+            </Button>
+            <Button
+              onClick={() =>
+                document.getElementById('menu-start')?.scrollIntoView({ behavior: 'smooth' })
+              }
+            >
+              Tap to order
+            </Button>
+          </div>
+        </section>
+      ) : null}
+
+      <div id="menu-start" className="space-y-6">
+        {categories.map((category) => {
+          const items = menu.data.items.filter((item) => item.category_id === category.id);
+          if (items.length === 0) return null;
+          return (
+            <section key={category.id} className="space-y-3">
+              <h2 className="m-0 text-sm uppercase tracking-[0.18em] text-muted">
+                {pickI18n(category.name, locale)}
+              </h2>
+              <div className="menu-grid">
+                {items.map((item) => (
+                  <DishTile
+                    key={item.id}
+                    item={item}
+                    locale={locale}
+                    currency={session.branch.currency}
+                    onOpen={() => onOpenItem(item.id)}
+                  />
+                ))}
+              </div>
+            </section>
+          );
+        })}
+      </div>
 
       {cartCount > 0 ? (
         <div className="cart-bar">
@@ -82,7 +128,125 @@ export function MenuScreen({
           <Button onClick={onOpenCart}>View order</Button>
         </div>
       ) : null}
+
+      <WhileYouWait info={info.data} items={menu.data.items} />
     </div>
+  );
+}
+
+/** CUS-03 / SCR-01 extended panel: WiFi, rewards and a mini-game while waiting. */
+function WhileYouWait({
+  info,
+  items,
+}: {
+  info: GuestBranchInfo | undefined;
+  items: MenuItem[];
+}): JSX.Element | null {
+  const [round, setRound] = useState(0);
+  const [picked, setPicked] = useState<string | null>(null);
+  const [score, setScore] = useState({ correct: 0, total: 0 });
+  const [copied, setCopied] = useState(false);
+
+  const quiz = useMemo(() => {
+    if (items.length < 4) return null;
+    const seed = (round * 7 + 3) % items.length;
+    const answer = items[seed];
+    if (!answer) return null;
+    const options = [answer, ...items.filter((item) => item.id !== answer.id).slice(0, 3)]
+      .map((item) => ({ id: item.id, name: item.name }))
+      .sort((a, b) => (a.name.en ?? '').localeCompare(b.name.en ?? ''));
+    return { answer, options };
+  }, [items, round]);
+
+  if (!info && !quiz) return null;
+
+  return (
+    <section className="space-y-3 rounded-xl border border-line p-4">
+      <h2 className="m-0 text-sm uppercase tracking-[0.18em] text-muted">While you wait</h2>
+
+      {info?.wifi_ssid ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+          <span>
+            WiFi <strong>{info.wifi_ssid}</strong>
+            {info.wifi_password ? (
+              <span className="text-muted"> · password {info.wifi_password}</span>
+            ) : null}
+          </span>
+          <Button
+            variant="ghost"
+            onClick={() => {
+              if (!info.wifi_password) return;
+              void navigator.clipboard?.writeText(info.wifi_password).then(() => {
+                setCopied(true);
+                window.setTimeout(() => setCopied(false), 1_500);
+              });
+            }}
+            disabled={!info.wifi_password}
+          >
+            {copied ? 'Copied' : 'Copy password'}
+          </Button>
+        </div>
+      ) : (
+        <p className="m-0 text-xs text-muted">Ask a waiter for the WiFi password.</p>
+      )}
+
+      {info?.rewards_note ? (
+        <p className="m-0 text-sm">
+          <span className="font-semibold">Rewards: </span>
+          {info.rewards_note}
+        </p>
+      ) : null}
+
+      {quiz && info?.games_enabled !== false ? (
+        <div className="space-y-2 border-t border-line pt-3">
+          <p className="m-0 text-sm font-semibold">
+            Guess the dish ({score.correct}/{score.total} correct)
+          </p>
+          <p className="m-0 text-xs text-muted">Which one is on tonight&apos;s menu? Pick one.</p>
+          <div className="grid grid-cols-2 gap-2">
+            {quiz.options.map((option) => {
+              const correct = option.id === quiz.answer.id;
+              const chosen = picked === option.id;
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  className={`rms-chip justify-center ${
+                    picked && chosen
+                      ? correct
+                        ? '!border-[var(--rms-ok)]'
+                        : '!border-[var(--rms-danger)]'
+                      : ''
+                  }`}
+                  aria-pressed={chosen}
+                  onClick={() => {
+                    if (picked) return;
+                    setPicked(option.id);
+                    setScore((current) => ({
+                      correct: current.correct + (correct ? 1 : 0),
+                      total: current.total + 1,
+                    }));
+                  }}
+                >
+                  {option.name.en ?? option.name.bn ?? 'Dish'}
+                </button>
+              );
+            })}
+          </div>
+          {picked ? (
+            <Button
+              variant="ghost"
+              onClick={() => {
+                setPicked(null);
+                setRound((value) => value + 1);
+              }}
+            >
+              Next dish
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
   );
 }
 

@@ -26,6 +26,10 @@ export function ShiftScreen({ session }: { session: StaffSession }): JSX.Element
     queryFn: () => api.get<Shift | null>(`/s/shifts/current?branch_id=${branchId}`),
     enabled: Boolean(branchId),
   });
+  const timeclock = useQuery({
+    queryKey: ['timeclock-self'],
+    queryFn: () => api.get<{ entry_id: string; clock_in: string } | null>('/s/timeclock'),
+  });
 
   if (shift.isPending) {
     return (
@@ -68,6 +72,29 @@ export function ShiftScreen({ session }: { session: StaffSession }): JSX.Element
           {message}
         </p>
       ) : null}
+
+      <Card className="flex flex-wrap items-center justify-between gap-3 p-4">
+        <div>
+          <p className="m-0 font-semibold">Time clock</p>
+          <p className="m-0 text-xs text-muted">
+            {timeclock.data
+              ? `Clocked in since ${new Date(timeclock.data.clock_in).toLocaleTimeString()}`
+              : 'Not clocked in'}
+          </p>
+        </div>
+        <Button
+          variant={timeclock.data ? 'danger' : 'primary'}
+          onClick={() => {
+            setMessage(null);
+            void api
+              .post('/s/timeclock', { action: timeclock.data ? 'out' : 'in' })
+              .then(() => queryClient.invalidateQueries({ queryKey: ['timeclock-self'] }))
+              .catch((caught: unknown) => setMessage(problemText(caught)));
+          }}
+        >
+          {timeclock.data ? 'Clock out' : 'Clock in'}
+        </Button>
+      </Card>
 
       {!shift.data ? (
         <EmptyState

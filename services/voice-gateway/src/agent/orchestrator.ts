@@ -63,6 +63,10 @@ export class VoiceOrchestrator {
       },
       onOrder: async (order) => {
         this.orderPlaced = true;
+        this.deps.send({
+          type: 'order.created',
+          order: { id: order.id, order_no: order.order_no, total: order.total },
+        });
         this.deps.logger.info({ orderId: order.id, orderNo: order.order_no }, 'voice order placed');
       },
       onHandoff: async (reason) => {
@@ -281,6 +285,26 @@ export class VoiceOrchestrator {
     } finally {
       clearTimeout(timer);
       this.busy = false;
+    }
+  }
+
+  /** UI-13: the visual allergy chips write straight to the server-side cart. */
+  async setAllergens(allergens: string[]): Promise<void> {
+    await this.toolRouter.execute('set_allergy_filter', { allergens });
+  }
+
+  /** SCR-02 checkout button; deterministic, no LLM turn. */
+  async checkout(): Promise<void> {
+    if (this.orderPlaced) return;
+    const outcome = await this.toolRouter.execute('checkout', {});
+    if (!outcome.ok) {
+      const result = outcome.result as { error?: unknown };
+      this.deps.send({
+        type: 'error',
+        code: 'checkout_failed',
+        message: typeof result.error === 'string' ? result.error : 'Could not place the order yet.',
+        retryable: true,
+      });
     }
   }
 

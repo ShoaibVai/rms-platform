@@ -137,6 +137,37 @@ export const qrSheetResponseSchema = z.object({
 });
 export type QrSheetResponse = z.infer<typeof qrSheetResponseSchema>;
 
+// ---- Payment QR builder (A.2, CUS-04) --------------------------------------
+export const branchPaymentMethodSchema = z.object({
+  id: uuidSchema.optional(),
+  label: z.string().min(1).max(80),
+  account_name: z.string().max(120).nullable().optional(),
+  account_number: z.string().max(64).nullable().optional(),
+  note: z.string().max(300).nullable().optional(),
+  /** data:image/(png|jpeg|webp);base64,... - max 96 KB keeps the JSON body small. */
+  qr_image: z
+    .string()
+    .min(1)
+    .max(96_000)
+    .refine(
+      (value) => /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(value),
+      'qr_image must be a base64 PNG/JPEG/WebP data URL',
+    ),
+  is_active: z.boolean().default(true),
+  sort: z.number().int().nonnegative().default(0),
+});
+export type BranchPaymentMethod = z.infer<typeof branchPaymentMethodSchema>;
+
+export const putBranchPaymentMethodsRequestSchema = z.object({
+  methods: z.array(branchPaymentMethodSchema).max(10),
+});
+export type PutBranchPaymentMethodsRequest = z.infer<typeof putBranchPaymentMethodsRequestSchema>;
+
+export const branchPaymentMethodsResponseSchema = z.object({
+  methods: z.array(branchPaymentMethodSchema),
+});
+export type BranchPaymentMethodsResponse = z.infer<typeof branchPaymentMethodsResponseSchema>;
+
 // ---- Floor plan (MGT-04) ---------------------------------------------------
 export const floorPlanTableInputSchema = z.object({
   id: uuidSchema.optional(),

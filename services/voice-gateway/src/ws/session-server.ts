@@ -261,6 +261,7 @@ export class VoiceWsServer {
       persona: runtime.session.persona,
       greeting: runtime.session.greeting,
       menu_version: runtime.session.menu_version,
+      providers: runtime.adapters.providers,
     });
     void runtime.orchestrator.playGreeting(runtime.session.greeting);
 
@@ -319,6 +320,12 @@ export class VoiceWsServer {
         return;
       case 'barge_in':
         runtime.orchestrator.bargeIn();
+        return;
+      case 'filters.set':
+        await runtime.orchestrator.setAllergens(frame.data.allergens);
+        return;
+      case 'checkout':
+        await runtime.orchestrator.checkout();
         return;
       case 'text.input':
         runtime.lastPartial = frame.data.text;

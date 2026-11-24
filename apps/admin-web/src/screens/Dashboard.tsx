@@ -1,5 +1,20 @@
-import type { AdminMenuItem, Branch, MenuResponse } from '@rms/shared-types';
-import { Card, ErrorState, Skeleton, Stat, connectRealtime, formatMoney } from '@rms/ui-kit';
+import type {
+  AdminMenuItem,
+  Branch,
+  FloorResponse,
+  KdsTicketsResponse,
+  MenuResponse,
+} from '@rms/shared-types';
+import {
+  Badge,
+  Card,
+  ErrorState,
+  Skeleton,
+  Stat,
+  TicketAge,
+  connectRealtime,
+  formatMoney,
+} from '@rms/ui-kit';
 import { useQuery } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
@@ -21,6 +36,26 @@ export function DashboardScreen(): JSX.Element {
   const menu = useQuery({
     queryKey: ['branch-menu', branchId],
     queryFn: () => api.get<MenuResponse>(`/a/branches/${branchId}/menu`),
+    enabled: Boolean(branchId),
+  });
+  const floor = useQuery({
+    queryKey: ['floor', branchId],
+    queryFn: () => api.get<FloorResponse>(`/s/floor?branch_id=${branchId}`),
+    enabled: Boolean(branchId),
+    refetchInterval: 20_000,
+  });
+  const tickets = useQuery({
+    queryKey: ['tickets', 'expo'],
+    queryFn: () => api.get<KdsTicketsResponse>('/s/kds/tickets'),
+    refetchInterval: 20_000,
+  });
+  const today = new Date().toISOString().slice(0, 10);
+  const sales = useQuery({
+    queryKey: ['dash-sales', branchId, today],
+    queryFn: () =>
+      api.get<{ rows: unknown[]; totals: { orders: number; revenue: string; avg_ticket: string } }>(
+        `/a/branches/${branchId}/reports/sales?by=hour&date=${today}`,
+      ),
     enabled: Boolean(branchId),
   });
 
@@ -81,9 +116,76 @@ export function DashboardScreen(): JSX.Element {
         />
         <Stat
           label="Tax / service"
-          value={branch ? `${branch.tax_rate}% / ${branch.service_charge_rate}%` : '—'}
+          value={branch ? `${branch.tax_rate}% / ${branch.service_charge_rate}%` : '-'}
+        />
+        <Stat
+          label="Today's sales"
+          value={formatMoney(sales.data?.totals.revenue ?? '0.00')}
+          hint={`${sales.data?.totals.orders ?? 0} orders · avg ${formatMoney(
+            sales.data?.totals.avg_ticket ?? '0.00',
+          )}`}
         />
         <Stat label="Live events" value={events} hint="since this screen opened" />
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Card className="space-y-3 p-4">
+          <div className="flex items-center justify-between">
+            <h2 className="m-0 text-sm uppercase tracking-[0.18em] text-muted">Live floor</h2>
+            <Badge tone="ok">
+              {floor.data?.zones.flatMap((zone) => zone.tables).length ?? 0} tables
+            </Badge>
+          </div>
+          {floor.isPending ? <Skeleton lines={2} /> : null}
+          {floor.data ? (
+            <div className="space-y-2">
+              {floor.data.zones.map((zone) => (
+                <div key={zone.id}>
+                  <p className="m-0 text-xs uppercase text-muted">{zone.name}</p>
+                  <div className="flex flex-wrap gap-1">
+                    {zone.tables.map((table) => (
+                      <span
+                        key={table.id}
+                        className="rounded border border-line px-2 py-1 text-xs"
+                        data-status={table.status}
+                        title={`${table.status}${table.open_order_id ? ' · order open' : ''}`}
+                      >
+                        {table.label}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </Card>
+
+        <Card className="space-y-3 p-4">
+          <div className="flex items-center justify-between">
+            <h2 className="m-0 text-sm uppercase tracking-[0.18em] text-muted">Kitchen snapshot</h2>
+            <Badge tone={tickets.data && tickets.data.tickets.length > 0 ? 'warn' : 'ok'}>
+              {tickets.data?.tickets.length ?? 0} open
+            </Badge>
+          </div>
+          {tickets.isPending ? <Skeleton lines={2} /> : null}
+          {tickets.data?.tickets.length === 0 ? (
+            <p className="m-0 text-sm text-muted">No open tickets.</p>
+          ) : (
+            <ul className="m-0 list-none space-y-1 p-0 text-sm">
+              {tickets.data?.tickets.slice(0, 8).map((ticket) => (
+                <li key={ticket.order_id} className="flex items-center justify-between gap-2">
+                  <span>
+                    <span className="font-semibold">{ticket.order_no}</span>{' '}
+                    <span className="text-xs text-muted">
+                      {ticket.table_label} · {ticket.items.length} items
+                    </span>
+                  </span>
+                  <TicketAge firedAt={ticket.fired_at} />
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
       </div>
 
       <div className="grid gap-4 lg:grid-cols-[1.2fr_1fr]">

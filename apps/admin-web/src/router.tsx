@@ -8,8 +8,19 @@ import {
 } from '@tanstack/react-router';
 import { Badge, Button } from '@rms/ui-kit';
 import { DashboardScreen } from './screens/Dashboard.js';
+import { CrmScreen } from './screens/Crm.js';
+import { FloorPlanScreen } from './screens/FloorPlan.js';
+import { InventoryScreen } from './screens/Inventory.js';
 import { MenuAdminScreen } from './screens/MenuAdmin.js';
+import { PaymentsScreen } from './screens/Payments.js';
 import { QrSheetScreen } from './screens/QrSheet.js';
+import { ProcurementScreen } from './screens/Procurement.js';
+import { RecipesScreen } from './screens/Recipes.js';
+import { ReportsScreen } from './screens/Reports.js';
+import { ReservationsScreen } from './screens/Reservations.js';
+import { ReviewsScreen } from './screens/Reviews.js';
+import { SettingsScreen } from './screens/Settings.js';
+import { StaffingScreen } from './screens/Staffing.js';
 import { useAdmin } from './state.js';
 
 function Shell(): JSX.Element {
@@ -46,6 +57,56 @@ function Shell(): JSX.Element {
               Menu
             </Link>
             <Link
+              to="/inventory"
+              className="rms-chip"
+              activeProps={{
+                'aria-current': 'page',
+                className: 'rms-chip !border-accent !text-accent',
+              }}
+            >
+              Inventory
+            </Link>
+            <Link
+              to="/recipes"
+              className="rms-chip"
+              activeProps={{
+                'aria-current': 'page',
+                className: 'rms-chip !border-accent !text-accent',
+              }}
+            >
+              Recipes
+            </Link>
+            <Link
+              to="/procurement"
+              className="rms-chip"
+              activeProps={{
+                'aria-current': 'page',
+                className: 'rms-chip !border-accent !text-accent',
+              }}
+            >
+              Purchasing
+            </Link>
+            <Link
+              to="/floor"
+              className="rms-chip"
+              activeProps={{
+                'aria-current': 'page',
+                className: 'rms-chip !border-accent !text-accent',
+              }}
+            >
+              Floor
+            </Link>
+            <Link
+              to="/reservations"
+              className="rms-chip"
+              activeProps={{
+                'aria-current': 'page',
+                className: 'rms-chip !border-accent !text-accent',
+              }}
+            >
+              Bookings
+            </Link>
+            <Link
               to="/qr"
               className="rms-chip"
               activeProps={{
@@ -54,6 +115,66 @@ function Shell(): JSX.Element {
               }}
             >
               QR
+            </Link>
+            <Link
+              to="/payments"
+              className="rms-chip"
+              activeProps={{
+                'aria-current': 'page',
+                className: 'rms-chip !border-accent !text-accent',
+              }}
+            >
+              Payments
+            </Link>
+            <Link
+              to="/reports"
+              className="rms-chip"
+              activeProps={{
+                'aria-current': 'page',
+                className: 'rms-chip !border-accent !text-accent',
+              }}
+            >
+              Reports
+            </Link>
+            <Link
+              to="/crm"
+              className="rms-chip"
+              activeProps={{
+                'aria-current': 'page',
+                className: 'rms-chip !border-accent !text-accent',
+              }}
+            >
+              Guests
+            </Link>
+            <Link
+              to="/settings"
+              className="rms-chip"
+              activeProps={{
+                'aria-current': 'page',
+                className: 'rms-chip !border-accent !text-accent',
+              }}
+            >
+              Settings
+            </Link>
+            <Link
+              to="/reviews"
+              className="rms-chip"
+              activeProps={{
+                'aria-current': 'page',
+                className: 'rms-chip !border-accent !text-accent',
+              }}
+            >
+              Reviews
+            </Link>
+            <Link
+              to="/staffing"
+              className="rms-chip"
+              activeProps={{
+                'aria-current': 'page',
+                className: 'rms-chip !border-accent !text-accent',
+              }}
+            >
+              Staffing
             </Link>
           </nav>
 
@@ -101,13 +222,94 @@ const menuRoute = createRoute({
   component: MenuAdminScreen,
 });
 
+const inventoryRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/inventory',
+  component: InventoryScreen,
+});
+
+const recipesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/recipes',
+  component: RecipesScreen,
+});
+
+const procurementRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/procurement',
+  component: ProcurementScreen,
+});
+
+const floorRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/floor',
+  component: FloorPlanScreen,
+});
+
+const reservationsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/reservations',
+  component: ReservationsScreen,
+});
+
+const reportsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/reports',
+  component: ReportsScreen,
+});
+
+const crmRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/crm',
+  component: CrmScreen,
+});
+
+const settingsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/settings',
+  component: SettingsScreen,
+});
+
+const reviewsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/reviews',
+  component: ReviewsScreen,
+});
+
+const staffingRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/staffing',
+  component: StaffingScreen,
+});
+
 const qrRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/qr',
   component: QrSheetScreen,
 });
 
-const routeTree = rootRoute.addChildren([dashboardRoute, menuRoute, qrRoute]);
+const paymentsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/payments',
+  component: PaymentsScreen,
+});
+
+const routeTree = rootRoute.addChildren([
+  dashboardRoute,
+  menuRoute,
+  inventoryRoute,
+  recipesRoute,
+  procurementRoute,
+  floorRoute,
+  reservationsRoute,
+  reportsRoute,
+  crmRoute,
+  settingsRoute,
+  reviewsRoute,
+  staffingRoute,
+  qrRoute,
+  paymentsRoute,
+]);
 
 export const router = createRouter({
   routeTree,

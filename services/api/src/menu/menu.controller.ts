@@ -134,4 +134,17 @@ export class AdminMenuController {
     this.menu.assertBranchScope(branchId, actor.branchIds);
     return this.menu.getMenu(actor.orgId, branchId);
   }
+
+  /** OPS-01/05: staff order screen needs the same modifier groups the guest sees. */
+  @Get('branches/:id/menu/items/:itemId')
+  @RequirePermissions('orders.create')
+  async branchMenuItem(
+    @Param('id', new ParseUUIDPipe()) branchId: string,
+    @Param('itemId', new ParseUUIDPipe()) itemId: string,
+    @CurrentActor() actor: Actor,
+  ): Promise<unknown> {
+    if (actor.kind !== 'staff') throw forbidden('Staff route');
+    this.menu.assertBranchScope(branchId, actor.branchIds);
+    return this.menu.getItem(itemId, actor.orgId, branchId);
+  }
 }

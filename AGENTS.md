@@ -429,12 +429,12 @@ curl -fsS http://localhost:3000/health
 Out of scope for these phases: loyalty/reputation/AI-insight P2 modules beyond what the
 schema already models.
 
-**Status at HEAD:** phases 1–4 implemented. Phase 4 gate is exercised by
-`pnpm test:e2e` (guest order → KDS push, guest offline replay, KDS offline bump, all four
-apps rendering). The full nginx topology can be checked with
-`infra/scripts/gen-dev-certs.sh && docker compose up -d && STAGING_URL=https://localhost pnpm exec playwright test`.
-Admin depth is intentionally a slice (branches, menu overrides, publish, QR sheet); the
-remaining SCR-10…17 screens are additive, not blockers.
+**Status at HEAD:** phases 1–4 implemented plus the P0/P1 feature completion pass. Phase 4
+gate is exercised by `pnpm test:e2e` (guest order → KDS push, guest offline replay, KDS
+offline bump, all four apps rendering). Admin covers SCR-10…17 (dashboard, menu/QR,
+inventory, recipes, purchasing, floor plan, reservations, reports/insights, CRM/loyalty,
+reviews, settings/RBAC, staffing, merchant payment QR). Merchant QR settlement is ADR-009;
+gateway adapters remain disabled stubs.
 
 ---
 

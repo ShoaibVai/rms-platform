@@ -40,3 +40,8 @@ export function pickI18n(value: I18nText | null | undefined, locale: Locale): st
   if (!value) return '';
   return value[locale] ?? value.en ?? '';
 }
+
+/** TEC-10: locale direction. bn/en are LTR; the hook is here for RTL locales. */
+export function directionFor(locale: string): 'ltr' | 'rtl' {
+  return ['ar', 'he', 'fa', 'ur'].includes(locale.toLowerCase()) ? 'rtl' : 'ltr';
+}

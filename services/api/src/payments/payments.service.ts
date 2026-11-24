@@ -20,7 +20,14 @@ import { TenantService } from '../platform/tenant.service.js';
 import { createAdapters } from './payment-provider.js';
 import type { PaymentAdapters } from './payment-provider.js';
 import { claimWebhookEvent, markWebhookEvent, webhookErrorMessage } from './webhook-inbox.js';
-import type { CashClaimDto, PaymentInitDto, PaymentSplitDto, TipDto } from './dto/payment.dto.js';
+import type {
+  CashClaimDto,
+  PaymentInitDto,
+  PaymentMethodInputDto,
+  PaymentSplitDto,
+  QrClaimDto,
+  TipDto,
+} from './dto/payment.dto.js';
 
 interface GuestActorInput {
   orgId: string;
@@ -187,6 +194,342 @@ export class PaymentsService {
         return { payment_id: payment.id, status: 'pending', request_id: requestId };
       },
     );
+  }
+
+  // -------------------------------------------------------------------------
+  // Merchant QR payments (A.2, CUS-04) - the restaurant owns the QR, no gateway
+  // -------------------------------------------------------------------------
+
+  /** Active QR methods + the amount still payable for this order. */
+  async qrOptions(
+    actor: GuestActorInput,
+    orderId: string,
+  ): Promise<{
+    order_id: string;
+    amount: string;
+    currency: string;
+    reference: string;
+    methods: Array<{
+      id: string;
+      label: string;
+      account_name: string | null;
+      account_number: string | null;
+      note: string | null;
+      qr_image: string;
+    }>;
+  }> {
+    return this.tenant.transactionFor(
+      { orgId: actor.orgId, branchIds: [actor.branchId] },
+      async (tx) => {
+        const order = await this.ordering.getGuestOrderForPayment(
+          tx,
+          orderId,
+          actor.guestSessionId,
+        );
+        if (!order) throw notFound('Order not found');
+        if (order.status === 'voided') {
+          throw conflict('order-voided', 'Order is void', 'This order can no longer be paid.');
+        }
+
+        const [methods, amount] = await Promise.all([
+          tx.branchPaymentMethod.findMany({
+            where: { branchId: actor.branchId, isActive: true },
+            orderBy: { sort: 'asc' },
+          }),
+          this.qrAvailable(tx, order.id, order.total),
+        ]);
+
+        return {
+          order_id: order.id,
+          amount: money(amount),
+          currency: order.currency,
+          reference: order.orderNo,
+          methods: methods.map((method) => ({
+            id: method.id,
+            label: method.label,
+            account_name: method.accountName,
+            account_number: method.accountNumber,
+            note: method.note,
+            qr_image: method.qrImage,
+          })),
+        };
+      },
+    );
+  }
+
+  /** Guest scanned the merchant QR and says they paid; staff still has to confirm. */
+  async claimQr(
+    actor: GuestActorInput,
+    orderId: string,
+    dto: QrClaimDto,
+  ): Promise<{ payment_id: string; status: 'pending'; amount: string; tip_amount: string }> {
+    return this.tenant.transactionFor(
+      { orgId: actor.orgId, branchIds: [actor.branchId] },
+      async (tx) => {
+        const order = await this.ordering.getGuestOrderForPayment(
+          tx,
+          orderId,
+          actor.guestSessionId,
+        );
+        if (!order) throw notFound('Order not found');
+        if (order.status === 'closed' || order.status === 'voided') {
+          throw conflict('order-closed', 'Order is closed', 'This order can no longer be paid.');
+        }
+
+        const method = await tx.branchPaymentMethod.findFirst({
+          where: { id: dto.method_id, branchId: actor.branchId, isActive: true },
+        });
+        if (!method) throw notFound('Payment method not found');
+
+        const available = await this.qrAvailable(tx, order.id, order.total);
+        const amount = dto.amount ? new PrismaNs.Decimal(dto.amount) : available;
+        if (amount.lte(0)) {
+          throw conflict('already-paid', 'Nothing outstanding', 'This bill is already covered.');
+        }
+        if (amount.gt(available)) {
+          throw conflict(
+            'amount-exceeds-outstanding',
+            'Amount exceeds the bill',
+            `Only ${money(available)} is outstanding.`,
+          );
+        }
+
+        const tip = dto.tip_amount ? new PrismaNs.Decimal(dto.tip_amount) : new PrismaNs.Decimal(0);
+        const payment = await tx.payment.create({
+          data: {
+            orderId: order.id,
+            branchId: actor.branchId,
+            provider: 'qr',
+            providerRef: `qr-${randomUUID()}`,
+            method: 'upi_qr',
+            amount,
+            tipAmount: tip,
+            status: 'pending',
+            customerReference: dto.customer_reference ?? null,
+            claimedAt: new Date(),
+          },
+        });
+
+        await this.audit.record(tx, {
+          orgId: actor.orgId,
+          branchId: actor.branchId,
+          actorRole: 'guest',
+          action: 'payment.qr_claimed',
+          entity: 'payments',
+          entityId: payment.id,
+          after: {
+            amount: money(amount),
+            tip_amount: money(tip),
+            method: method.label,
+            customer_reference: dto.customer_reference ?? null,
+          },
+        });
+
+        return {
+          payment_id: payment.id,
+          status: 'pending',
+          amount: money(payment.amount),
+          tip_amount: money(payment.tipAmount),
+        };
+      },
+    );
+  }
+
+  async listPendingQr(input: { orgId: string; branchIds: string[] }): Promise<{
+    payments: Array<{
+      payment_id: string;
+      order_id: string;
+      order_no: string;
+      table_label: string | null;
+      amount: string;
+      tip_amount: string;
+      customer_reference: string | null;
+      claimed_at: Date;
+    }>;
+  }> {
+    return this.tenant.transactionFor(
+      { orgId: input.orgId, branchIds: input.branchIds },
+      async (tx) => {
+        const rows = await tx.payment.findMany({
+          where: { provider: 'qr', status: 'pending', claimedAt: { not: null } },
+          orderBy: { claimedAt: 'asc' },
+          include: {
+            order: { select: { id: true, orderNo: true, table: { select: { label: true } } } },
+          },
+        });
+        return {
+          payments: rows.map((row) => ({
+            payment_id: row.id,
+            order_id: row.orderId,
+            order_no: row.order.orderNo,
+            table_label: row.order.table?.label ?? null,
+            amount: money(row.amount),
+            tip_amount: money(row.tipAmount),
+            customer_reference: row.customerReference,
+            claimed_at: row.claimedAt ?? row.createdAt,
+          })),
+        };
+      },
+    );
+  }
+
+  async decideQr(input: {
+    orgId: string;
+    branchIds: string[];
+    staffId: string;
+    roleKey: string | null;
+    paymentId: string;
+    decision: 'confirm' | 'reject';
+    amount?: string;
+    note?: string;
+  }): Promise<{ payment_id: string; status: 'captured' | 'failed'; order_closed: boolean }> {
+    return this.tenant.transactionFor(
+      { orgId: input.orgId, branchIds: input.branchIds },
+      async (tx) => {
+        const payment = await tx.payment.findFirst({
+          where: { id: input.paymentId, provider: 'qr', status: 'pending' },
+        });
+        if (!payment) throw notFound('Payment claim not found');
+
+        if (input.decision === 'reject') {
+          await tx.payment.update({ where: { id: payment.id }, data: { status: 'failed' } });
+          await this.audit.record(tx, {
+            orgId: input.orgId,
+            branchId: payment.branchId,
+            actorId: input.staffId,
+            actorRole: input.roleKey,
+            action: 'payment.qr_rejected',
+            entity: 'payments',
+            entityId: payment.id,
+            before: { status: 'pending' },
+            after: { status: 'failed', note: input.note ?? null },
+          });
+          return { payment_id: payment.id, status: 'failed' as const, order_closed: false };
+        }
+
+        const amount = input.amount ? new PrismaNs.Decimal(input.amount) : payment.amount;
+        await this.capture(tx, {
+          orgId: input.orgId,
+          payment,
+          amount,
+          actorId: input.staffId,
+          actorRole: input.roleKey,
+        });
+        const orderClosed = await this.closeIfSettled(tx, payment.orderId, input.orgId);
+        return { payment_id: payment.id, status: 'captured' as const, order_closed: orderClosed };
+      },
+    );
+  }
+
+  async listPaymentMethods(
+    orgId: string,
+    branchId: string,
+  ): Promise<{
+    methods: Array<{
+      id: string;
+      label: string;
+      account_name: string | null;
+      account_number: string | null;
+      note: string | null;
+      qr_image: string;
+      is_active: boolean;
+      sort: number;
+    }>;
+  }> {
+    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const methods = await tx.branchPaymentMethod.findMany({
+        where: { branchId },
+        orderBy: { sort: 'asc' },
+      });
+      return { methods: methods.map((method) => this.toMethodResponse(method)) };
+    });
+  }
+
+  async putPaymentMethods(input: {
+    orgId: string;
+    branchId: string;
+    staffId: string;
+    methods: PaymentMethodInputDto[];
+  }): Promise<{
+    methods: Array<{
+      id: string;
+      label: string;
+      account_name: string | null;
+      account_number: string | null;
+      note: string | null;
+      qr_image: string;
+      is_active: boolean;
+      sort: number;
+    }>;
+  }> {
+    return this.tenant.transactionFor(
+      { orgId: input.orgId, branchIds: [input.branchId] },
+      async (tx) => {
+        await tx.branchPaymentMethod.deleteMany({ where: { branchId: input.branchId } });
+        for (const [index, method] of input.methods.entries()) {
+          await tx.branchPaymentMethod.create({
+            data: {
+              branchId: input.branchId,
+              label: method.label,
+              accountName: method.account_name ?? null,
+              accountNumber: method.account_number ?? null,
+              note: method.note ?? null,
+              qrImage: method.qr_image,
+              isActive: method.is_active ?? true,
+              sort: method.sort ?? index,
+            },
+          });
+        }
+
+        await this.audit.record(tx, {
+          orgId: input.orgId,
+          branchId: input.branchId,
+          actorId: input.staffId,
+          actorRole: 'manager',
+          action: 'payment_methods.updated',
+          entity: 'branch_payment_methods',
+          entityId: input.branchId,
+          after: { count: input.methods.length },
+        });
+
+        const methods = await tx.branchPaymentMethod.findMany({
+          where: { branchId: input.branchId },
+          orderBy: { sort: 'asc' },
+        });
+        return { methods: methods.map((method) => this.toMethodResponse(method)) };
+      },
+    );
+  }
+
+  private toMethodResponse(method: {
+    id: string;
+    label: string;
+    accountName: string | null;
+    accountNumber: string | null;
+    note: string | null;
+    qrImage: string;
+    isActive: boolean;
+    sort: number;
+  }): {
+    id: string;
+    label: string;
+    account_name: string | null;
+    account_number: string | null;
+    note: string | null;
+    qr_image: string;
+    is_active: boolean;
+    sort: number;
+  } {
+    return {
+      id: method.id,
+      label: method.label,
+      account_name: method.accountName,
+      account_number: method.accountNumber,
+      note: method.note,
+      qr_image: method.qrImage,
+      is_active: method.isActive,
+      sort: method.sort,
+    };
   }
 
   async split(
@@ -556,7 +899,7 @@ export class PaymentsService {
         amount: money(updated.amount),
         tip_amount: money(updated.tipAmount),
         method: updated.method as PaymentMethod,
-        provider: updated.provider as 'stripe' | 'razorpay' | 'cash',
+        provider: updated.provider as 'stripe' | 'razorpay' | 'cash' | 'qr',
       },
     });
 
@@ -611,6 +954,34 @@ export class PaymentsService {
       _sum: { amount: true },
     });
     return new PrismaNs.Decimal(total).sub(captured._sum.amount ?? 0);
+  }
+
+  /**
+   * QR availability nets out captured money and recent pending claims, so two guests
+   * on the same table cannot both "pay the full bill" in the 15-minute claim window.
+   */
+  private async qrAvailable(
+    tx: PrismaNs.TransactionClient,
+    orderId: string,
+    total: PrismaNs.Decimal,
+  ): Promise<PrismaNs.Decimal> {
+    const since = new Date(Date.now() - 15 * 60_000);
+    const [captured, pending] = await Promise.all([
+      tx.payment.aggregate({
+        where: { orderId, status: 'captured' },
+        _sum: { amount: true },
+      }),
+      tx.payment.aggregate({
+        where: {
+          orderId,
+          provider: 'qr',
+          status: 'pending',
+          createdAt: { gte: since },
+        },
+        _sum: { amount: true },
+      }),
+    ]);
+    return new PrismaNs.Decimal(total).sub(captured._sum.amount ?? 0).sub(pending._sum.amount ?? 0);
   }
 
   /** Exposed for shift reconciliation and tests. */

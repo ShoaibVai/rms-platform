@@ -7,14 +7,18 @@ import {
   useOnline,
   useOutboxCount,
   useOutboxFlush,
+  type FlushResult,
 } from '@rms/ui-kit';
+import type { StaffCreateOrderResponse } from '@rms/shared-types';
 import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { outbox } from './api.js';
 import { clearStaff, loadStaff, refreshStaff, type StaffSession } from './auth.js';
 import { ApprovalsScreen } from './screens/Approvals.js';
 import { FloorScreen } from './screens/Floor.js';
 import { LoginScreen } from './screens/Login.js';
+import { OrderScreen } from './screens/Order.js';
+import { PaymentsScreen } from './screens/Payments.js';
 import { ShiftScreen } from './screens/Shift.js';
 
 export function App(): JSX.Element {
@@ -25,7 +29,25 @@ export function App(): JSX.Element {
   const pending = useOutboxCount(outbox);
   const queryClient = useQueryClient();
 
-  useOutboxFlush(outbox);
+  // OPS-01/05: a queued offline order is created first; fire it as soon as the
+  // server returns the order id so the kitchen never misses it (ADR-006).
+  useOutboxFlush(
+    outbox,
+    useCallback((result: FlushResult) => {
+      for (const accepted of result.accepted) {
+        if (accepted.write.path !== '/s/orders') continue;
+        const created = accepted.response as StaffCreateOrderResponse | null;
+        const orderId = created?.order?.id;
+        if (orderId) {
+          void outbox.enqueue({
+            method: 'POST',
+            path: `/s/orders/${orderId}/fire`,
+            label: 'Fire queued order',
+          });
+        }
+      }
+    }, []),
+  );
 
   // Refresh the 15-minute access token if the app sat idle.
   useEffect(() => {
@@ -76,7 +98,9 @@ export function App(): JSX.Element {
           </div>
           <nav className="flex items-center gap-1" aria-label="Sections">
             {[
+              { id: '/order', label: 'Order' },
               { id: '/floor', label: 'Floor' },
+              { id: '/payments', label: 'Payments' },
               { id: '/approvals', label: 'Approvals' },
               { id: '/shift', label: 'Shift' },
             ].map((tab) => (
@@ -108,7 +132,11 @@ export function App(): JSX.Element {
       </header>
 
       <main>
-        {path === '/approvals' ? (
+        {path === '/order' ? (
+          <OrderScreen session={session} />
+        ) : path === '/payments' ? (
+          <PaymentsScreen />
+        ) : path === '/approvals' ? (
           <ApprovalsScreen />
         ) : path === '/shift' ? (
           <ShiftScreen session={session} />

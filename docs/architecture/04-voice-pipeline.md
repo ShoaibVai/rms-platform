@@ -116,11 +116,14 @@ Binary messages are PCM16 16 kHz mono; JSON frames are validated by
 | | `audio.end` / `turn.end` | End of speech / push-to-talk release; finalize the transcript. |
 | | `barge_in` | Cancel TTS playback and return to `listening`. |
 | | `text.input` | Text fallback (UI-16); bypasses STT. |
+| | `filters.set` | Allergy/dietary chips (UI-13) write to the server-side cart. |
+| | `checkout` | Deterministic checkout button (no LLM turn). |
 | | `session.close` | Finalize the session and release the active-stream lock. |
 | gateway → client | `session.ready` | Session id, branch/table, locale, persona, greeting, menu version. |
 | | `agent.state` | FSM state (`idle → listening → … → speaking`). |
 | | `transcript.partial` / `transcript.final` | STT output with confidence. |
 | | `cart.delta` | Server-side cart snapshot after every tool mutation. |
+| | `order.created` | Voice checkout succeeded: order id, number and total (client navigates to status/payment). |
 | | `menu.item_sold_out` | Live 86 pushed from the `rms:events` consumer group. |
 | | `tts.audio` | Base64 PCM chunk; `final: true` closes the utterance. |
 | | `handoff` / `error` | Human handoff or a retryable turn/STT error. |

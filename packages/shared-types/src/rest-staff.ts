@@ -181,3 +181,36 @@ export const closeShiftResponseSchema = shiftSchema.extend({
   variance: moneySchema,
 });
 export type CloseShiftResponse = z.infer<typeof closeShiftResponseSchema>;
+
+// ---- Merchant QR settlement (A.2, CUS-04) ---------------------------------
+export const pendingQrPaymentSchema = z.object({
+  payment_id: uuidSchema,
+  order_id: uuidSchema,
+  order_no: z.string(),
+  table_label: z.string().nullable(),
+  amount: moneySchema,
+  tip_amount: moneySchema,
+  customer_reference: z.string().nullable(),
+  claimed_at: isoDateTimeSchema,
+});
+export type PendingQrPayment = z.infer<typeof pendingQrPaymentSchema>;
+
+export const pendingQrPaymentsResponseSchema = z.object({
+  payments: z.array(pendingQrPaymentSchema),
+});
+export type PendingQrPaymentsResponse = z.infer<typeof pendingQrPaymentsResponseSchema>;
+
+export const qrPaymentDecisionRequestSchema = z.object({
+  decision: z.enum(['confirm', 'reject']),
+  /** Staff may confirm the amount actually received; defaults to the claim. */
+  amount: moneySchema.optional(),
+  note: z.string().max(500).optional(),
+});
+export type QrPaymentDecisionRequest = z.infer<typeof qrPaymentDecisionRequestSchema>;
+
+export const qrPaymentDecisionResponseSchema = z.object({
+  payment_id: uuidSchema,
+  status: z.enum(['captured', 'failed']),
+  order_closed: z.boolean(),
+});
+export type QrPaymentDecisionResponse = z.infer<typeof qrPaymentDecisionResponseSchema>;
