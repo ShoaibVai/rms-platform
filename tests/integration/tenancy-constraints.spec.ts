@@ -105,7 +105,7 @@ describe.skipIf(!enabled)('tenancy constraints (MGT-05, ADR-004)', () => {
 
     const pk = await owner.query<{ def: string }>(
       `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint
-       WHERE conname = 'loyalty_accounts_pkey'`,
+       WHERE conrelid = 'loyalty_accounts'::regclass AND contype = 'p'`,
     );
     expect(pk.rows[0]?.def).toBe('PRIMARY KEY (org_id, guest_id)');
 

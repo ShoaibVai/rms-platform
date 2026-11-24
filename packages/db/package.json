@@ -9,16 +9,32 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./drizzle": {
+      "types": "./dist/drizzle.d.ts",
+      "import": "./dist/drizzle.js"
+    },
+    "./schema": {
+      "types": "./dist/schema/index.d.ts",
+      "import": "./dist/schema/index.js"
+    },
+    "./money": {
+      "types": "./dist/money.d.ts",
+      "import": "./dist/money.js"
     }
   },
   "files": [
     "dist"
   ],
   "scripts": {
-    "db:generate": "prisma generate",
+    "db:generate": "drizzle-kit generate",
+    "db:check": "drizzle-kit check",
     "db:migrate": "tsx scripts/migrate.ts",
     "db:reset": "tsx scripts/migrate.ts --reset",
     "db:seed": "tsx scripts/seed.ts",
+    "db:drift": "tsx scripts/drift.ts",
+    "db:baseline:verify": "tsx scripts/baseline-verify.ts",
+    "db:schema:export": "tsx scripts/schema-export.ts",
     "db:lint-rls": "tsx scripts/lint-rls.ts",
     "db:parity": "tsx scripts/parity.ts",
     "db:parity:local": "tsx scripts/parity-local.ts",
@@ -30,11 +46,15 @@
     "@prisma/client": "^6.2.1",
     "@rms/shared-types": "workspace:*",
     "argon2": "^0.41.1",
+    "decimal.js": "10.6.0",
     "dotenv": "^16.4.7",
-    "pg": "^8.13.1"
+    "drizzle-orm": "0.45.4",
+    "drizzle-zod": "0.8.3",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
-    "@types/pg": "^8.11.10",
+    "@types/pg": "^8.15.5",
+    "drizzle-kit": "0.31.11",
     "prisma": "^6.2.1",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3"

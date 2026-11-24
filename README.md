@@ -4,11 +4,17 @@ Engineered architecture for the platform specified in **RMS Feature & UI Specifi
 
 > Spec feature IDs (`CUS-*`, `OPS-*`, `MGT-*`, `TEC-*`, `UI-*`, `SCR-*`) are cited throughout so every architectural element traces back to a requirement.
 
-> **Implementation status (2026-11-23):** Phases 1–4 plus the P0/P1 feature completion
-> pass are implemented and green — `pnpm verify`, `db:lint-rls`, `db:parity:local`,
-> unit/contract/integration/security and the Playwright smoke (`pnpm test:e2e`).
+> **Implementation status (2026-11-24):** Phases 1–4 plus the P0/P1 feature completion
+> pass are implemented. A platform migration is in progress per ADR-010…015:
+> Stage 1 (`packages/db`, Drizzle schema/migrations/seed/RLS) is green; the API,
+> worker, voice gateway and PWAs remain on the pre-migration stack until their
+> stages complete. During this window `@rms/db` is the legacy Prisma surface and
+> `@rms/db/drizzle` is the new Drizzle surface.
+>
+> Original status: `pnpm verify`, `db:lint-rls`, `db:parity:local`,
+> unit/contract/integration/security and the Playwright smoke (`pnpm test:e2e`) were green.
 > The four PWAs live in `apps/*`; the shared component/protocol layer in
-> `packages/ui-kit`. Admin now covers dashboard, menu/QR, inventory, recipes,
+> `packages/ui-kit`. Admin covers dashboard, menu/QR, inventory, recipes,
 > purchasing, floor plan, reservations, reports/insights, CRM/loyalty, reviews,
 > settings/RBAC, staffing and merchant payment QR. Guest includes the voice waiter,
 > merchant-QR payment/split/tip, receipts and reviews. Staff includes order taking and
@@ -26,21 +32,21 @@ Engineered architecture for the platform specified in **RMS Feature & UI Specifi
 
 ## Documentation index
 
-| Doc                                                                   | Contents                                                                                                                                 |
-| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| [01 System Context](docs/architecture/01-system-context.md)           | C4 L1: actors, external systems, trust zones, architectural forces                                                                       |
-| [02 Container View](docs/architecture/02-container-view.md)           | C4 L2: stack choices, containers, runtime flows                                                                                          |
-| [03 Component Views](docs/architecture/03-component-views.md)         | C4 L3: api module map, ordering+KDS flow, tenancy, offline strategy                                                                      |
-| [04 Voice Pipeline](docs/architecture/04-voice-pipeline.md)           | STT→LLM→TTS design, FSM, tools, guardrails, latency budget                                                                               |
-| [05 Deployment Topology](docs/architecture/05-deployment-topology.md) | on-prem single-branch vs cloud multi-branch, backup/DR                                                                                   |
-| [Data Model](docs/data/01-data-model.md)                              | ER overview, tenancy rules, cluster notes                                                                                                |
-| [DDL](docs/data/schema.sql)                                           | Complete PostgreSQL 16 schema (~45 tables) incl. RLS                                                                                     |
-| [REST API](docs/contracts/01-rest-api.md)                             | Guest/staff/admin/internal endpoints + webhook handling                                                                                  |
-| [Real-time Channels](docs/contracts/02-realtime-channels.md)          | Socket.IO namespaces, rooms, payloads, delivery guarantees                                                                               |
-| [Event Catalog](docs/contracts/03-event-catalog.md)                   | 31 domain events: payloads, producers, consumers, idempotency                                                                            |
-| [Security, RBAC & PCI](docs/security/01-security-rbac-pci.md)         | trust zones, auth, RBAC matrix, SAQ-A scope, privacy                                                                                     |
-| [Capacity & NFR](docs/nfr/01-capacity-nfr.md)                         | SLOs, capacity model, latency budgets, growth triggers                                                                                   |
-| [ADRs](docs/adr/)                                                     | 001 modular monolith · 002 Socket.IO · 003 outbox eventing · 004 RLS tenancy · 005 voice adapters · 006 offline PWA · 007 payments SAQ-A |
+| Doc                                                                   | Contents                                                                                                                                                                                                                                                        |
+| --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [01 System Context](docs/architecture/01-system-context.md)           | C4 L1: actors, external systems, trust zones, architectural forces                                                                                                                                                                                              |
+| [02 Container View](docs/architecture/02-container-view.md)           | C4 L2: stack choices, containers, runtime flows                                                                                                                                                                                                                 |
+| [03 Component Views](docs/architecture/03-component-views.md)         | C4 L3: api module map, ordering+KDS flow, tenancy, offline strategy                                                                                                                                                                                             |
+| [04 Voice Pipeline](docs/architecture/04-voice-pipeline.md)           | STT→LLM→TTS design, FSM, tools, guardrails, latency budget                                                                                                                                                                                                      |
+| [05 Deployment Topology](docs/architecture/05-deployment-topology.md) | on-prem single-branch vs cloud multi-branch, backup/DR                                                                                                                                                                                                          |
+| [Data Model](docs/data/01-data-model.md)                              | ER overview, tenancy rules, cluster notes                                                                                                                                                                                                                       |
+| [DDL](docs/data/schema.sql)                                           | Complete PostgreSQL 16 schema (~45 tables) incl. RLS                                                                                                                                                                                                            |
+| [REST API](docs/contracts/01-rest-api.md)                             | Guest/staff/admin/internal endpoints + webhook handling                                                                                                                                                                                                         |
+| [Real-time Channels](docs/contracts/02-realtime-channels.md)          | Socket.IO namespaces, rooms, payloads, delivery guarantees                                                                                                                                                                                                      |
+| [Event Catalog](docs/contracts/03-event-catalog.md)                   | 31 domain events: payloads, producers, consumers, idempotency                                                                                                                                                                                                   |
+| [Security, RBAC & PCI](docs/security/01-security-rbac-pci.md)         | trust zones, auth, RBAC matrix, SAQ-A scope, privacy                                                                                                                                                                                                            |
+| [Capacity & NFR](docs/nfr/01-capacity-nfr.md)                         | SLOs, capacity model, latency budgets, growth triggers                                                                                                                                                                                                          |
+| [ADRs](docs/adr/)                                                     | 001 modular monolith · 002 Socket.IO · 003 outbox eventing · 004 RLS tenancy · 005 voice adapters · 006 offline PWA · 007 payments SAQ-A · 009 merchant QR · 010 Hono · 011 Drizzle · 012 shared AI brain · 013 durable cart · 014 print ledger · 015 RPC types |
 
 ## Repo layout
 
@@ -73,12 +79,18 @@ Engineered architecture for the platform specified in **RMS Feature & UI Specifi
 cp .env.example .env                # fill secrets (openssl rand -base64 48)
 pnpm install
 docker compose up -d postgres redis # dev override publishes 5432/6379
-pnpm db:migrate                     # Prisma migrations as the owner role
-pnpm db:seed                        # idempotent demo fixture (branch-1, branch-2)
-pnpm verify                         # lint + typecheck + tests + contract + build
+pnpm db:migrate                     # Drizzle migrations as the owner role
+pnpm db:seed                        # idempotent demo fixture + Drizzle spec extras
+pnpm db:check && pnpm db:drift      # migration journal + schema drift gates
+pnpm db:baseline:verify             # disposable DB: migrations, RLS, functions
+pnpm verify                         # lint + typecheck + db:check + tests + build
 pnpm build && pnpm test:integration # api → outbox → worker + live fake-provider voice
 pnpm test:security                  # RBAC, cross-branch IDOR, stale tokens, rate limits
 ```
+
+> After a local `pnpm db:reset`, flush Redis (`docker exec rms-redis-1 redis-cli FLUSHALL`).
+> The outbox id sequence restarts, and a retained `rms:events` stream would reject the
+> lower ids; production never resets the sequence.
 
 Run the processes locally (they load the repository `.env`):
 

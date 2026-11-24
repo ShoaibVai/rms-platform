@@ -1536,6 +1536,9 @@ async function seedData(): Promise<void> {
 export async function runSeed(): Promise<void> {
   try {
     await seedData();
+    // New Drizzle-only tables/columns (cart, print, persona flags). Kept
+    // separate until the legacy Prisma fixture is fully ported.
+    await import('./seed-extras.js');
   } finally {
     await prisma.$disconnect();
   }

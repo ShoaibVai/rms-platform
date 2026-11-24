@@ -1,917 +1,41 @@
--- ============================================================================
--- RMS — Restaurant Management System · PostgreSQL 16 schema (target state P0→P2)
--- Conventions: snake_case, UUID v7 PKs, money NUMERIC(12,2), i18n JSONB,
---   {tenant scoping: org_id on catalog rows, branch_id on operational rows}
--- Tenancy enforcement via RLS (see bottom). Prisma models live in packages/db.
--- ============================================================================
-
-CREATE EXTENSION IF NOT EXISTS pgcrypto;   -- gen_random_bytes
-CREATE EXTENSION IF NOT EXISTS citext;     -- case-insensitive emails
-
--- UUID v7 (time-ordered). PostgreSQL 16 has no native uuidv7(); this keeps
--- index locality for append-heavy tables (orders, events, audit) as specified.
-CREATE OR REPLACE FUNCTION rms_uuid_v7() RETURNS uuid
-LANGUAGE plpgsql
-VOLATILE
-AS $$
-DECLARE
-    unix_ts_ms bytea;
-    rand_bytes bytea;
-    uuid_bytes bytea;
-BEGIN
-    -- 48-bit big-endian unix milliseconds
-    unix_ts_ms := substring(int8send((extract(epoch FROM clock_timestamp()) * 1000)::bigint) FROM 3);
-    rand_bytes := gen_random_bytes(10);
-    uuid_bytes := unix_ts_ms || rand_bytes;
-    -- version 7 in the high nibble of byte 6, RFC 4122 variant in byte 8
-    uuid_bytes := set_byte(uuid_bytes, 6, (get_byte(uuid_bytes, 6) & 15) | 112);
-    uuid_bytes := set_byte(uuid_bytes, 8, (get_byte(uuid_bytes, 8) & 63) | 128);
-    RETURN encode(uuid_bytes, 'hex')::uuid;
-END;
-$$;
-
--- ---------------------------------------------------------------------------
--- 1. TENANCY
--- ---------------------------------------------------------------------------
-CREATE TABLE organizations (
-    id            uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    name          text NOT NULL,
-    slug          citext UNIQUE NOT NULL,
-    currency      char(3) NOT NULL DEFAULT 'BDT',
-    timezone      text NOT NULL DEFAULT 'Asia/Dhaka',
-    created_at    timestamptz NOT NULL DEFAULT now(),
-    updated_at    timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE TABLE branches (
-    id                  uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    org_id              uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-    code                citext NOT NULL,                       -- URL path segment: /{code}/{tableCode}
-    name                text NOT NULL,
-    locale              text NOT NULL DEFAULT 'en',            -- branch default locale (bn, en, ...)
-    timezone            text NOT NULL DEFAULT 'Asia/Dhaka',
-    tax_rate            NUMERIC(5,2)  NOT NULL DEFAULT 0,
-    service_charge_rate NUMERIC(5,2)  NOT NULL DEFAULT 0,
-    voice_persona_name  text,                                   -- UI-01, per-branch persona
-    voice_persona_avatar_url text,
-    voice_config        jsonb NOT NULL DEFAULT '{}',            -- STT/TTS/LLM provider + greeting script
-    menu_version        bigint NOT NULL DEFAULT 1,              -- guest PWA cache revalidation
-    address             jsonb NOT NULL DEFAULT '{}',
-    is_active           boolean NOT NULL DEFAULT true,
-    created_at          timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (org_id, code)
-);
-
--- ---------------------------------------------------------------------------
--- 2. IDENTITY & RBAC (OPS-06, UI-32)
--- ---------------------------------------------------------------------------
-CREATE TABLE staff_users (
-    id            uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    org_id        uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-    email         citext UNIQUE NOT NULL,
-    phone         text,
-    full_name     text NOT NULL,
-    password_hash text,                     -- null => SSO-only account
-    is_active     boolean NOT NULL DEFAULT true,
-    created_at    timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE TABLE roles (
-    id      uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    org_id  uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-    key     text NOT NULL,                  -- waiter | chef | expo | manager | admin | owner
-    name    text NOT NULL,
-    UNIQUE (org_id, key)
-);
-
-CREATE TABLE permissions (
-    id   text PRIMARY KEY,                  -- e.g. 'orders.void', 'inventory.adjust', 'menu.publish'
-    description text NOT NULL
-);
-
-CREATE TABLE role_permissions (
-    role_id       uuid NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
-    permission_id text NOT NULL REFERENCES permissions(id) ON DELETE CASCADE,
-    PRIMARY KEY (role_id, permission_id)
-);
-
--- One staff user may hold different roles in different branches (MGT-10)
-CREATE TABLE staff_branch_roles (
-    staff_id  uuid NOT NULL REFERENCES staff_users(id) ON DELETE CASCADE,
-    branch_id uuid NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-    role_id   uuid NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
-    PRIMARY KEY (staff_id, branch_id, role_id)
-);
-
-CREATE TABLE refresh_tokens (
-    id          uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    staff_id    uuid NOT NULL REFERENCES staff_users(id) ON DELETE CASCADE,
-    token_hash  text NOT NULL,
-    expires_at  timestamptz NOT NULL,
-    revoked_at  timestamptz,
-    created_at  timestamptz NOT NULL DEFAULT now()
-);
-
--- ---------------------------------------------------------------------------
--- 3. FLOOR & TABLES (MGT-04, UI-30)
--- ---------------------------------------------------------------------------
-CREATE TABLE floor_zones (
-    id        uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    branch_id uuid NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-    name      text NOT NULL,
-    sort      int NOT NULL DEFAULT 0
-);
-
-CREATE TABLE restaurant_tables (
-    id         uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    branch_id  uuid NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-    zone_id    uuid REFERENCES floor_zones(id) ON DELETE SET NULL,
-    label      text NOT NULL,
-    seats      int  NOT NULL DEFAULT 2,
-    shape      text NOT NULL DEFAULT 'square',  -- square | round | rect
-    x          int NOT NULL DEFAULT 0,          -- floor-plan editor canvas coords
-    y          int NOT NULL DEFAULT 0,
-    status     text NOT NULL DEFAULT 'available'
-               CHECK (status IN ('available','occupied','reserved','dirty','blocked')),
-    qr_token   text UNIQUE NOT NULL,            -- per-table secret in QR URL
-    UNIQUE (branch_id, label)
-);
-
--- Anonymous guest session, minted when a table QR is scanned (CUS-01)
-CREATE TABLE guest_sessions (
-    id          uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    branch_id   uuid NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-    table_id    uuid REFERENCES restaurant_tables(id) ON DELETE SET NULL,
-    token       text UNIQUE NOT NULL,       -- signed, table-scoped
-    locale      text NOT NULL DEFAULT 'en',
-    created_at  timestamptz NOT NULL DEFAULT now(),
-    last_seen_at timestamptz NOT NULL DEFAULT now()
-);
-
--- ---------------------------------------------------------------------------
--- 4. MENU (org catalog) + BRANCH OVERRIDES (MGT-10, MGT-16, CUS-02, CUS-12)
--- ---------------------------------------------------------------------------
-CREATE TABLE menu_categories (
-    id        uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    org_id    uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-    parent_id uuid REFERENCES menu_categories(id) ON DELETE CASCADE,
-    name_i18n jsonb NOT NULL,               -- {"en":"Starters","bn":"স্টার্টার"}
-    sort      int NOT NULL DEFAULT 0,
-    is_active boolean NOT NULL DEFAULT true
-);
-
-CREATE TABLE menu_items (
-    id             uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    org_id         uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-    category_id    uuid NOT NULL REFERENCES menu_categories(id),
-    slug           citext NOT NULL,
-    name_i18n      jsonb NOT NULL,
-    description_i18n jsonb NOT NULL DEFAULT '{}',
-    image_url      text,
-    base_price     NUMERIC(12,2) NOT NULL CHECK (base_price >= 0),
-    dietary_tags   text[] NOT NULL DEFAULT '{}',   -- vegetarian|vegan|halal|gluten-free...
-    allergens      text[] NOT NULL DEFAULT '{}',   -- milk|eggs|peanuts|fish|shellfish...
-    prep_station   text NOT NULL DEFAULT 'expo'    -- KDS routing target (OPS-03)
-                   CHECK (prep_station IN ('grill','fry','cold','bar','pastry','expo')),
-    prep_minutes   int NOT NULL DEFAULT 10,
-    is_active      boolean NOT NULL DEFAULT true,
-    created_at     timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (org_id, slug)
-);
-
-CREATE TABLE modifier_groups (
-    id         uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    org_id     uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-    name_i18n  jsonb NOT NULL,
-    min_select int NOT NULL DEFAULT 0,
-    max_select int NOT NULL DEFAULT 1,
-    is_required boolean NOT NULL DEFAULT false
-);
-
-CREATE TABLE modifiers (
-    id          uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    group_id    uuid NOT NULL REFERENCES modifier_groups(id) ON DELETE CASCADE,
-    name_i18n   jsonb NOT NULL,
-    price_delta NUMERIC(12,2) NOT NULL DEFAULT 0,
-    is_default  boolean NOT NULL DEFAULT false,
-    sort        int NOT NULL DEFAULT 0
-);
-
-CREATE TABLE menu_item_modifier_groups (
-    menu_item_id  uuid NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE,
-    group_id      uuid NOT NULL REFERENCES modifier_groups(id) ON DELETE CASCADE,
-    sort          int NOT NULL DEFAULT 0,
-    PRIMARY KEY (menu_item_id, group_id)
-);
-
--- Per-branch pricing / availability / visibility (86-ing lives here)
-CREATE TABLE branch_menu_overrides (
-    branch_id      uuid NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-    menu_item_id   uuid NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE,
-    price_override NUMERIC(12,2),
-    is_available   boolean NOT NULL DEFAULT true,      -- false = 86'd
-    is_hidden      boolean NOT NULL DEFAULT false,
-    available_count int,                               -- null = uncounted, else countdown to 0 → auto-86
-    updated_at     timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (branch_id, menu_item_id)
-);
-
--- ---------------------------------------------------------------------------
--- 5. INVENTORY, RECIPES, PROCUREMENT (MGT-02, MGT-03, MGT-08)
--- ---------------------------------------------------------------------------
-CREATE TABLE suppliers (
-    id      uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    org_id  uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-    name    text NOT NULL,
-    contact jsonb NOT NULL DEFAULT '{}'
-);
-
-CREATE TABLE ingredients (
-    id            uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    org_id        uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-    supplier_id   uuid REFERENCES suppliers(id) ON DELETE SET NULL,
-    name          text NOT NULL,
-    unit          text NOT NULL,                     -- kg | l | pcs
-    cost_per_unit NUMERIC(12,4) NOT NULL DEFAULT 0,
-    is_active     boolean NOT NULL DEFAULT true
-);
-
-CREATE TABLE recipes (
-    id            uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    org_id        uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-    menu_item_id  uuid NOT NULL REFERENCES menu_items(id) ON DELETE CASCADE,
-    yield_portions int NOT NULL DEFAULT 1,
-    is_current    boolean NOT NULL DEFAULT true
-);
--- one current recipe per item (partial unique; not expressible as a table constraint)
-CREATE UNIQUE INDEX idx_recipes_current_item ON recipes (menu_item_id) WHERE is_current;
-
-CREATE TABLE recipe_items (
-    recipe_id    uuid NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
-    ingredient_id uuid NOT NULL REFERENCES ingredients(id),
-    qty_per_portion NUMERIC(12,4) NOT NULL CHECK (qty_per_portion > 0),
-    PRIMARY KEY (recipe_id, ingredient_id)
-);
-
-CREATE TABLE branch_inventory (
-    branch_id     uuid NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-    ingredient_id uuid NOT NULL REFERENCES ingredients(id),
-    qty_on_hand   NUMERIC(12,3) NOT NULL DEFAULT 0,
-    reorder_level NUMERIC(12,3) NOT NULL DEFAULT 0,
-    updated_at    timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (branch_id, ingredient_id)
-);
-
-CREATE TABLE inventory_movements (           -- append-only ledger
-    id            bigserial PRIMARY KEY,
-    branch_id     uuid NOT NULL REFERENCES branches(id),
-    ingredient_id uuid NOT NULL REFERENCES ingredients(id),
-    delta         NUMERIC(12,3) NOT NULL,
-    movement_type text NOT NULL CHECK (movement_type IN ('purchase','sale','waste','adjustment','transfer')),
-    reference     jsonb NOT NULL DEFAULT '{}',       -- {order_id} | {po_id} | {reason}
-    occurred_at   timestamptz NOT NULL DEFAULT now(),
-    staff_id      uuid REFERENCES staff_users(id)
-) WITH (fillfactor = 90);
-CREATE INDEX idx_inv_mov_branch_ing ON inventory_movements (branch_id, ingredient_id, occurred_at DESC);
-
-CREATE TABLE purchase_orders (
-    id          uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    branch_id   uuid NOT NULL REFERENCES branches(id),
-    supplier_id uuid NOT NULL REFERENCES suppliers(id),
-    status      text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','sent','received','cancelled')),
-    total       NUMERIC(12,2) NOT NULL DEFAULT 0,
-    created_at  timestamptz NOT NULL DEFAULT now(),
-    received_at timestamptz
-);
-
-CREATE TABLE purchase_order_items (
-    id            uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    po_id         uuid NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
-    ingredient_id uuid NOT NULL REFERENCES ingredients(id),
-    qty_ordered   NUMERIC(12,3) NOT NULL,
-    qty_received  NUMERIC(12,3) NOT NULL DEFAULT 0,
-    unit_cost     NUMERIC(12,4) NOT NULL
-);
-
--- ---------------------------------------------------------------------------
--- 6. GUEST CRM, RESERVATIONS, LOYALTY (MGT-05, MGT-11, MGT-12)
--- ---------------------------------------------------------------------------
-CREATE TABLE guests (
-    id           uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    org_id       uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-    email        citext,
-    phone        text,
-    full_name    text,
-    segment      text NOT NULL DEFAULT 'new' CHECK (segment IN ('new','regular','lapsed','vip')),
-    total_visits int NOT NULL DEFAULT 0,
-    total_spend  NUMERIC(12,2) NOT NULL DEFAULT 0,
-    last_visit_at timestamptz,
-    notes        text,
-    consent_contact boolean NOT NULL DEFAULT false,
-    created_at   timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (org_id, email),
-    UNIQUE (org_id, phone)
-);
-
-CREATE TABLE reservations (
-    id          uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    branch_id   uuid NOT NULL REFERENCES branches(id),
-    guest_id    uuid REFERENCES guests(id) ON DELETE SET NULL,
-    table_id    uuid REFERENCES restaurant_tables(id),       -- assigned on confirm
-    party_size  int NOT NULL,
-    slot        timestamptz NOT NULL,
-    status      text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','confirmed','seated','no_show','cancelled')),
-    source      text NOT NULL DEFAULT 'qr' CHECK (source IN ('qr','phone','whatsapp','walk_in')),
-    created_at  timestamptz NOT NULL DEFAULT now()
-);
--- MGT-05: only live reservations hold a slot; unassigned tables never conflict and
--- a cancelled/no-show row must not block re-booking.
-CREATE UNIQUE INDEX idx_reservations_table_slot ON reservations (branch_id, table_id, slot)
-    WHERE status IN ('pending','confirmed') AND table_id IS NOT NULL;
-
-CREATE TABLE loyalty_accounts (
-    org_id   uuid NOT NULL REFERENCES organizations(id),
-    guest_id uuid NOT NULL REFERENCES guests(id) ON DELETE CASCADE,
-    points   int NOT NULL DEFAULT 0,
-    tier     text NOT NULL DEFAULT 'bronze' CHECK (tier IN ('bronze','silver','gold')),
-    PRIMARY KEY (org_id, guest_id)           -- one account per org, not per guest (MGT-12, ADR-004)
-);
-
-CREATE TABLE loyalty_transactions (          -- points ledger; balance is derived
-    id          bigserial PRIMARY KEY,
-    org_id      uuid NOT NULL REFERENCES organizations(id),
-    account_id  uuid NOT NULL,
-    delta       int NOT NULL,
-    reason      text NOT NULL,               -- order_placed | redeemed | adjusted | expired
-    order_id    uuid,                        -- FK added after orders (deferred, see §7)
-    created_at  timestamptz NOT NULL DEFAULT now(),
-    CONSTRAINT fk_loyalty_transactions_account
-        FOREIGN KEY (org_id, account_id) REFERENCES loyalty_accounts(org_id, guest_id) ON DELETE CASCADE
-);
-
--- ---------------------------------------------------------------------------
--- 7. ORDERS (CUS-01/04/12, OPS-01/04/05) — one pipeline, three channels
--- ---------------------------------------------------------------------------
-CREATE TABLE orders (
-    id              uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    branch_id       uuid NOT NULL REFERENCES branches(id),
-    table_id        uuid REFERENCES restaurant_tables(id),
-    guest_session_id uuid REFERENCES guest_sessions(id) ON DELETE SET NULL,
-    guest_id        uuid REFERENCES guests(id) ON DELETE SET NULL,   -- set when identified
-    order_no        text NOT NULL,           -- human-readable, per-branch daily sequence
-    business_date   date NOT NULL DEFAULT CURRENT_DATE,  -- branch-local day of the sequence (ADR-008)
-    channel         text NOT NULL CHECK (channel IN ('qr','waiter','voice')),
-    status          text NOT NULL DEFAULT 'draft'
-                    CHECK (status IN ('draft','placed','fired','partially_ready','ready','served','closed','voided','unpaid')),
-    subtotal        NUMERIC(12,2) NOT NULL DEFAULT 0,
-    tax_amount      NUMERIC(12,2) NOT NULL DEFAULT 0,
-    service_charge  NUMERIC(12,2) NOT NULL DEFAULT 0,
-    discount_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
-    total           NUMERIC(12,2) NOT NULL DEFAULT 0,
-    currency        char(3) NOT NULL DEFAULT 'BDT',
-    allergy_flags   text[] NOT NULL DEFAULT '{}',      -- CUS-08 → printed on KOT (UI-23)
-    server_staff_id uuid REFERENCES staff_users(id),   -- waiter who owns the table
-    placed_at       timestamptz,
-    fired_at        timestamptz,
-    closed_at       timestamptz,
-    created_at      timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX idx_orders_branch_status ON orders (branch_id, status) WHERE status NOT IN ('closed','voided');
--- ADR-008: the daily sequence restarts on the branch's local day, so the day is part of the key.
-CREATE UNIQUE INDEX idx_orders_business_day ON orders (branch_id, business_date, order_no);
-
-CREATE TABLE order_items (
-    id                 uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    order_id           uuid NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-    menu_item_id       uuid NOT NULL REFERENCES menu_items(id),
-    line_no            int NOT NULL,
-    name_snapshot      text NOT NULL,                 -- i18n snapshot at order time
-    unit_price_snapshot NUMERIC(12,2) NOT NULL,
-    qty                int NOT NULL CHECK (qty > 0),
-    status             text NOT NULL DEFAULT 'pending'
-                       CHECK (status IN ('pending','fired','preparing','ready','served','voided')),
-    station            text NOT NULL DEFAULT 'expo',  -- denormalized KDS routing (frozen at fire)
-    notes              text,                          -- "extra spicy", "no onion"
-    allergy_callout    text,                          -- high-contrast KDS callout (UI-23)
-    void_reason        text,
-    created_at         timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (order_id, line_no)
-);
-CREATE INDEX idx_order_items_routing ON order_items (order_id, station, status);
-
-CREATE TABLE order_item_modifiers (
-    order_item_id     uuid NOT NULL REFERENCES order_items(id) ON DELETE CASCADE,
-    modifier_id       uuid NOT NULL REFERENCES modifiers(id),
-    name_snapshot     text NOT NULL,
-    price_delta_snapshot NUMERIC(12,2) NOT NULL DEFAULT 0,
-    PRIMARY KEY (order_item_id, modifier_id)
-);
-
-CREATE TABLE order_events (                  -- append-only order timeline (CUS-06, audit)
-    id         bigserial PRIMARY KEY,
-    order_id   uuid NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-    event_type text NOT NULL,                -- placed | fired | item_added | item_voided | bumped | ready | payment_captured...
-    actor_type text NOT NULL CHECK (actor_type IN ('guest','staff','system','voice_agent')),
-    actor_id   text,                         -- staff uuid | guest_session uuid | 'system'
-    payload    jsonb NOT NULL DEFAULT '{}',
-    occurred_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX idx_order_events_order ON order_events (order_id);
-CREATE INDEX idx_order_events_at ON order_events USING brin (occurred_at);
-
--- Deferred FK (orders is created below in this section's numbering)
-ALTER TABLE loyalty_transactions
-    ADD CONSTRAINT fk_loyalty_tx_order FOREIGN KEY (order_id) REFERENCES orders(id);
-
-CREATE TABLE manager_approvals (             -- OPS-04: void/comp approvals at the table
-    id           uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    branch_id    uuid NOT NULL REFERENCES branches(id),
-    order_id     uuid NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-    requested_by uuid NOT NULL REFERENCES staff_users(id),
-    approved_by  uuid REFERENCES staff_users(id),
-    action       text NOT NULL CHECK (action IN ('void_item','comp_item','void_order','discount','reprint')),
-    payload      jsonb NOT NULL DEFAULT '{}',
-    status       text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
-    created_at   timestamptz NOT NULL DEFAULT now(),
-    decided_at   timestamptz
-);
-
-CREATE TABLE human_help_requests (           -- CUS-09 "Ask for a Human"
-    id             uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    branch_id      uuid NOT NULL REFERENCES branches(id),
-    table_id       uuid NOT NULL REFERENCES restaurant_tables(id),
-    order_id       uuid REFERENCES orders(id) ON DELETE SET NULL,
-    reason         text,
-    status         text NOT NULL DEFAULT 'requested' CHECK (status IN ('requested','acknowledged','resolved')),
-    requested_at   timestamptz NOT NULL DEFAULT now(),
-    acknowledged_by uuid REFERENCES staff_users(id)
-);
-
--- ---------------------------------------------------------------------------
--- 8. PAYMENTS & BILL SPLIT (CUS-04, TEC-03) - no PAN storage (ADR-007)
--- ---------------------------------------------------------------------------
--- Merchant-owned payment QR codes (no gateway): the guest scans the restaurant's
--- bKash/Nagad/bank QR and staff confirms receipt (A.2, CUS-04).
-CREATE TABLE branch_payment_methods (
-    id             uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    branch_id      uuid NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-    label          text NOT NULL,                    -- "bKash", "Nagad", "City Bank"
-    account_name   text,
-    account_number text,
-    note           text,                             -- instructions shown to the guest
-    qr_image       text NOT NULL,                    -- data URL, <= 96 KB
-    is_active      boolean NOT NULL DEFAULT true,
-    sort           int NOT NULL DEFAULT 0,
-    created_at     timestamptz NOT NULL DEFAULT now(),
-    updated_at     timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX idx_branch_payment_methods_branch ON branch_payment_methods (branch_id, sort);
-
-CREATE TABLE payments (
-    id           uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    order_id     uuid NOT NULL REFERENCES orders(id),
-    branch_id    uuid NOT NULL REFERENCES branches(id),
-    provider     text NOT NULL,               -- stripe | razorpay | cash
-    provider_ref text,                        -- gateway payment_intent id
-    method       text NOT NULL CHECK (method IN ('card','upi_qr','wallet','cash')),
-    amount       NUMERIC(12,2) NOT NULL,
-    tip_amount   NUMERIC(12,2) NOT NULL DEFAULT 0,
-    status       text NOT NULL DEFAULT 'pending'
-                 CHECK (status IN ('pending','authorized','captured','failed','refunded')),
-    receipt_url  text,
-    customer_reference text,                  -- QR claim: guest-supplied txn id/note
-    claimed_at   timestamptz,                 -- when the guest said "I paid"
-    captured_at  timestamptz,
-    created_at   timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (provider, provider_ref)
-);
-
-CREATE TABLE bill_splits (                   -- per-guest portions of one order
-    id         uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    order_id   uuid NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-    label      text NOT NULL,                -- "Guest 1", "Sabu's phone"
-    share_amount NUMERIC(12,2) NOT NULL,
-    payment_id uuid REFERENCES payments(id),
-    status     text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','failed'))
-);
-
-CREATE TABLE webhook_events (                -- idempotent provider webhook intake (ADR-007)
-    provider     text NOT NULL,
-    event_id     text NOT NULL,
-    payload      jsonb NOT NULL,
-    status       text NOT NULL DEFAULT 'pending'
-                 CHECK (status IN ('pending','processed','failed')),
-    attempts     int NOT NULL DEFAULT 0,
-    last_error   text,
-    received_at  timestamptz NOT NULL DEFAULT now(),
-    processed_at timestamptz,
-    PRIMARY KEY (provider, event_id)
-);
-
--- ---------------------------------------------------------------------------
--- 9. STAFFING: SHIFTS, TIME CLOCK, SCHEDULING, TIPS (MGT-06, MGT-07, OPS-08)
--- ---------------------------------------------------------------------------
-CREATE TABLE shifts (
-    id            uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    branch_id     uuid NOT NULL REFERENCES branches(id),
-    staff_id      uuid NOT NULL REFERENCES staff_users(id),
-    opened_at     timestamptz NOT NULL DEFAULT now(),
-    closed_at     timestamptz,
-    opening_float NUMERIC(12,2) NOT NULL DEFAULT 0,
-    counted_cash  NUMERIC(12,2),
-    expected_cash NUMERIC(12,2),             -- computed at close
-    cash_variance NUMERIC(12,2),
-    status        text NOT NULL DEFAULT 'open' CHECK (status IN ('open','closed'))
-);
-
-CREATE TABLE time_entries (
-    id        uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    staff_id  uuid NOT NULL REFERENCES staff_users(id),
-    branch_id uuid NOT NULL REFERENCES branches(id),
-    clock_in  timestamptz NOT NULL,
-    clock_out timestamptz
-);
-
-CREATE TABLE schedules (
-    id        uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    branch_id uuid NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-    staff_id  uuid NOT NULL REFERENCES staff_users(id),
-    work_date date NOT NULL,
-    start_at  time NOT NULL,
-    end_at    time NOT NULL,
-    role_id   uuid REFERENCES roles(id),
-    UNIQUE (branch_id, staff_id, work_date)
-);
-
-CREATE TABLE tip_pool_entries (              -- MGT-07 tip distribution ledger
-    id        uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    shift_id  uuid NOT NULL REFERENCES shifts(id) ON DELETE CASCADE,
-    staff_id  uuid NOT NULL REFERENCES staff_users(id),
-    amount    NUMERIC(12,2) NOT NULL
-);
-
--- ---------------------------------------------------------------------------
--- 10. VOICE SESSIONS (TEC-07, MGT-18) — transcripts only, audio never persisted
--- ---------------------------------------------------------------------------
-CREATE TABLE voice_sessions (
-    id                uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    branch_id         uuid NOT NULL REFERENCES branches(id),
-    table_id          uuid REFERENCES restaurant_tables(id),
-    guest_session_id  uuid REFERENCES guest_sessions(id) ON DELETE SET NULL,
-    locale            text NOT NULL,
-    outcome           text CHECK (outcome IN ('converted','abandoned','handoff','error')),
-    turn_count        int NOT NULL DEFAULT 0,
-    stt_confidence_avg NUMERIC(4,3),
-    total_latency_ms  int,
-    started_at        timestamptz NOT NULL DEFAULT now(),
-    ended_at          timestamptz,
-    consent_recording boolean NOT NULL DEFAULT false
-);
-
-CREATE TABLE voice_turns (
-    id          bigserial PRIMARY KEY,
-    session_id  uuid NOT NULL REFERENCES voice_sessions(id) ON DELETE CASCADE,
-    turn_idx    int NOT NULL,
-    role        text NOT NULL CHECK (role IN ('guest','agent')),
-    text        text NOT NULL,
-    intent      text,
-    tool_calls  jsonb NOT NULL DEFAULT '[]',
-    stt_confidence NUMERIC(4,3),
-    latency_ms  jsonb NOT NULL DEFAULT '{}',  -- {"stt":300,"llm":500,"tts":280}
-    occurred_at timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (session_id, turn_idx)
-);
-
--- ---------------------------------------------------------------------------
--- 11. PLATFORM: OUTBOX, AUDIT (TEC-08, TEC-09)
--- ---------------------------------------------------------------------------
-CREATE TABLE reviews (                      -- MGT-13 / UI-38: post-visit inbox + recovery
-    id            uuid PRIMARY KEY DEFAULT rms_uuid_v7(),
-    branch_id     uuid NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-    order_id      uuid REFERENCES orders(id) ON DELETE SET NULL,
-    guest_id      uuid REFERENCES guests(id) ON DELETE SET NULL,
-    rating        int NOT NULL CHECK (rating BETWEEN 1 AND 5),
-    comment       text,
-    channel       text NOT NULL DEFAULT 'in_app'
-                  CHECK (channel IN ('in_app','google','yelp','tripadvisor')),
-    status        text NOT NULL DEFAULT 'new'
-                  CHECK (status IN ('new','replied','recovered','closed')),
-    recovery_note text,
-    created_at    timestamptz NOT NULL DEFAULT now(),
-    updated_at    timestamptz NOT NULL DEFAULT now()
-);
-CREATE UNIQUE INDEX idx_reviews_order ON reviews(order_id) WHERE order_id IS NOT NULL;
-CREATE INDEX idx_reviews_branch_created ON reviews(branch_id, created_at DESC);
-
-CREATE TABLE org_settings (                 -- SCR-17: typed settings behind /a/settings
-    org_id     uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-    key        text NOT NULL,
-    value      jsonb NOT NULL,
-    updated_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (org_id, key)
-);
-
-CREATE TABLE outbox_events (                 -- transactional outbox (ADR-003)
-    id             bigserial PRIMARY KEY,
-    branch_id      uuid,
-    aggregate_type text NOT NULL,             -- order | menu_item | table | payment ...
-    aggregate_id   text NOT NULL,
-    event_type     text NOT NULL,             -- e.g. order.placed (see event catalog)
-    payload        jsonb NOT NULL,
-    occurred_at    timestamptz NOT NULL DEFAULT now(),
-    published_at   timestamptz
-);
-CREATE INDEX idx_outbox_pending ON outbox_events (id) WHERE published_at IS NULL;
-CREATE INDEX idx_outbox_occurred ON outbox_events (occurred_at);   -- retention prune (Phase 3)
-
-CREATE TABLE audit_logs (                     -- append-only, admin/staff mutations (TEC-09)
-    id         bigserial PRIMARY KEY,
-    org_id     uuid NOT NULL,
-    branch_id  uuid,
-    actor_id   uuid REFERENCES staff_users(id),
-    actor_role text,
-    action     text NOT NULL,                 -- 'menu_item.updated', 'order.voided'...
-    entity     text NOT NULL,
-    entity_id  text,
-    before     jsonb,
-    after      jsonb,
-    ip         inet,
-    occurred_at timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX idx_audit_entity ON audit_logs (org_id, entity, entity_id);
-CREATE INDEX idx_audit_at ON audit_logs USING brin (occurred_at);
-
--- ---------------------------------------------------------------------------
--- 12. ROW-LEVEL SECURITY (ADR-004)
--- The runtime role sets, per request/transaction:
---   SET LOCAL rms.org_id = '<uuid>';
---   SET LOCAL rms.branch_ids = '<uuid>,<uuid>';
--- Policies are deny-by-default when the setting is absent.
--- The app role (rms_app) is not the table owner and has no BYPASSRLS.
--- ---------------------------------------------------------------------------
-
-CREATE OR REPLACE FUNCTION rms_current_org_id() RETURNS uuid
-LANGUAGE sql STABLE
-AS $$
-    SELECT NULLIF(current_setting('rms.org_id', true), '')::uuid
-$$;
-
-CREATE OR REPLACE FUNCTION rms_current_branch_ids() RETURNS uuid[]
-LANGUAGE sql STABLE
-AS $$
-    SELECT COALESCE(
-        string_to_array(NULLIF(current_setting('rms.branch_ids', true), ''), ',')::uuid[],
-        ARRAY[]::uuid[]
-    )
-$$;
-
--- --- Org-scoped tables ------------------------------------------------------
-ALTER TABLE organizations ENABLE ROW LEVEL SECURITY;
-CREATE POLICY organizations_tenant_scope ON organizations
-    USING (id = rms_current_org_id())
-    WITH CHECK (id = rms_current_org_id());
-
-ALTER TABLE branches ENABLE ROW LEVEL SECURITY;
-CREATE POLICY branches_tenant_scope ON branches
-    USING (org_id = rms_current_org_id())
-    WITH CHECK (org_id = rms_current_org_id());
-
-ALTER TABLE staff_users ENABLE ROW LEVEL SECURITY;
-CREATE POLICY staff_users_tenant_scope ON staff_users
-    USING (org_id = rms_current_org_id())
-    WITH CHECK (org_id = rms_current_org_id());
-
-ALTER TABLE roles ENABLE ROW LEVEL SECURITY;
-CREATE POLICY roles_tenant_scope ON roles
-    USING (org_id = rms_current_org_id())
-    WITH CHECK (org_id = rms_current_org_id());
-
-ALTER TABLE menu_categories ENABLE ROW LEVEL SECURITY;
-CREATE POLICY menu_categories_tenant_scope ON menu_categories
-    USING (org_id = rms_current_org_id())
-    WITH CHECK (org_id = rms_current_org_id());
-
-ALTER TABLE menu_items ENABLE ROW LEVEL SECURITY;
-CREATE POLICY menu_items_tenant_scope ON menu_items
-    USING (org_id = rms_current_org_id())
-    WITH CHECK (org_id = rms_current_org_id());
-
-ALTER TABLE modifier_groups ENABLE ROW LEVEL SECURITY;
-CREATE POLICY modifier_groups_tenant_scope ON modifier_groups
-    USING (org_id = rms_current_org_id())
-    WITH CHECK (org_id = rms_current_org_id());
-
-ALTER TABLE suppliers ENABLE ROW LEVEL SECURITY;
-CREATE POLICY suppliers_tenant_scope ON suppliers
-    USING (org_id = rms_current_org_id())
-    WITH CHECK (org_id = rms_current_org_id());
-
-ALTER TABLE ingredients ENABLE ROW LEVEL SECURITY;
-CREATE POLICY ingredients_tenant_scope ON ingredients
-    USING (org_id = rms_current_org_id())
-    WITH CHECK (org_id = rms_current_org_id());
-
-ALTER TABLE recipes ENABLE ROW LEVEL SECURITY;
-CREATE POLICY recipes_tenant_scope ON recipes
-    USING (org_id = rms_current_org_id())
-    WITH CHECK (org_id = rms_current_org_id());
-
-ALTER TABLE guests ENABLE ROW LEVEL SECURITY;
-CREATE POLICY guests_tenant_scope ON guests
-    USING (org_id = rms_current_org_id())
-    WITH CHECK (org_id = rms_current_org_id());
-
-ALTER TABLE loyalty_accounts ENABLE ROW LEVEL SECURITY;
-CREATE POLICY loyalty_accounts_tenant_scope ON loyalty_accounts
-    USING (org_id = rms_current_org_id())
-    WITH CHECK (org_id = rms_current_org_id());
-
-ALTER TABLE audit_logs ENABLE ROW LEVEL SECURITY;
-CREATE POLICY audit_logs_tenant_scope ON audit_logs
-    USING (org_id = rms_current_org_id())
-    WITH CHECK (org_id = rms_current_org_id());
-
-ALTER TABLE org_settings ENABLE ROW LEVEL SECURITY;
-CREATE POLICY org_settings_tenant_scope ON org_settings
-    USING (org_id = rms_current_org_id())
-    WITH CHECK (org_id = rms_current_org_id());
-
-ALTER TABLE reviews ENABLE ROW LEVEL SECURITY;
-CREATE POLICY reviews_tenant_scope ON reviews
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
--- --- Branch-scoped tables ---------------------------------------------------
-ALTER TABLE floor_zones ENABLE ROW LEVEL SECURITY;
-CREATE POLICY floor_zones_tenant_scope ON floor_zones
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE restaurant_tables ENABLE ROW LEVEL SECURITY;
-CREATE POLICY restaurant_tables_tenant_scope ON restaurant_tables
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE guest_sessions ENABLE ROW LEVEL SECURITY;
-CREATE POLICY guest_sessions_tenant_scope ON guest_sessions
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE branch_menu_overrides ENABLE ROW LEVEL SECURITY;
-CREATE POLICY branch_menu_overrides_tenant_scope ON branch_menu_overrides
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE branch_payment_methods ENABLE ROW LEVEL SECURITY;
-CREATE POLICY branch_payment_methods_tenant_scope ON branch_payment_methods
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE branch_inventory ENABLE ROW LEVEL SECURITY;
-CREATE POLICY branch_inventory_tenant_scope ON branch_inventory
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE inventory_movements ENABLE ROW LEVEL SECURITY;
-CREATE POLICY inventory_movements_tenant_scope ON inventory_movements
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE purchase_orders ENABLE ROW LEVEL SECURITY;
-CREATE POLICY purchase_orders_tenant_scope ON purchase_orders
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE reservations ENABLE ROW LEVEL SECURITY;
-CREATE POLICY reservations_tenant_scope ON reservations
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
-CREATE POLICY orders_tenant_scope ON orders
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE manager_approvals ENABLE ROW LEVEL SECURITY;
-CREATE POLICY manager_approvals_tenant_scope ON manager_approvals
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE human_help_requests ENABLE ROW LEVEL SECURITY;
-CREATE POLICY human_help_requests_tenant_scope ON human_help_requests
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE payments ENABLE ROW LEVEL SECURITY;
-CREATE POLICY payments_tenant_scope ON payments
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE shifts ENABLE ROW LEVEL SECURITY;
-CREATE POLICY shifts_tenant_scope ON shifts
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE time_entries ENABLE ROW LEVEL SECURITY;
-CREATE POLICY time_entries_tenant_scope ON time_entries
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE schedules ENABLE ROW LEVEL SECURITY;
-CREATE POLICY schedules_tenant_scope ON schedules
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE voice_sessions ENABLE ROW LEVEL SECURITY;
-CREATE POLICY voice_sessions_tenant_scope ON voice_sessions
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
-ALTER TABLE staff_branch_roles ENABLE ROW LEVEL SECURITY;
-CREATE POLICY staff_branch_roles_tenant_scope ON staff_branch_roles
-    USING (branch_id = ANY (rms_current_branch_ids()))
-    WITH CHECK (branch_id = ANY (rms_current_branch_ids()));
-
--- --- Derived tables: scope through their owning aggregate -------------------
-ALTER TABLE role_permissions ENABLE ROW LEVEL SECURITY;
-CREATE POLICY role_permissions_tenant_scope ON role_permissions
-    USING (EXISTS (SELECT 1 FROM roles r WHERE r.id = role_permissions.role_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM roles r WHERE r.id = role_permissions.role_id));
-
-ALTER TABLE refresh_tokens ENABLE ROW LEVEL SECURITY;
-CREATE POLICY refresh_tokens_tenant_scope ON refresh_tokens
-    USING (EXISTS (SELECT 1 FROM staff_users s WHERE s.id = refresh_tokens.staff_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM staff_users s WHERE s.id = refresh_tokens.staff_id));
-
-ALTER TABLE menu_item_modifier_groups ENABLE ROW LEVEL SECURITY;
-CREATE POLICY menu_item_modifier_groups_tenant_scope ON menu_item_modifier_groups
-    USING (EXISTS (SELECT 1 FROM menu_items mi WHERE mi.id = menu_item_modifier_groups.menu_item_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM menu_items mi WHERE mi.id = menu_item_modifier_groups.menu_item_id));
-
-ALTER TABLE recipe_items ENABLE ROW LEVEL SECURITY;
-CREATE POLICY recipe_items_tenant_scope ON recipe_items
-    USING (EXISTS (SELECT 1 FROM recipes r WHERE r.id = recipe_items.recipe_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM recipes r WHERE r.id = recipe_items.recipe_id));
-
-ALTER TABLE purchase_order_items ENABLE ROW LEVEL SECURITY;
-CREATE POLICY purchase_order_items_tenant_scope ON purchase_order_items
-    USING (EXISTS (SELECT 1 FROM purchase_orders po WHERE po.id = purchase_order_items.po_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM purchase_orders po WHERE po.id = purchase_order_items.po_id));
-
-ALTER TABLE loyalty_transactions ENABLE ROW LEVEL SECURITY;
-CREATE POLICY loyalty_transactions_tenant_scope ON loyalty_transactions
-    USING (org_id = rms_current_org_id())
-    WITH CHECK (org_id = rms_current_org_id());
-
-ALTER TABLE order_items ENABLE ROW LEVEL SECURITY;
-CREATE POLICY order_items_tenant_scope ON order_items
-    USING (EXISTS (SELECT 1 FROM orders o WHERE o.id = order_items.order_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM orders o WHERE o.id = order_items.order_id));
-
-ALTER TABLE order_item_modifiers ENABLE ROW LEVEL SECURITY;
-CREATE POLICY order_item_modifiers_tenant_scope ON order_item_modifiers
-    USING (EXISTS (SELECT 1 FROM order_items oi WHERE oi.id = order_item_modifiers.order_item_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM order_items oi WHERE oi.id = order_item_modifiers.order_item_id));
-
-ALTER TABLE order_events ENABLE ROW LEVEL SECURITY;
-CREATE POLICY order_events_tenant_scope ON order_events
-    USING (EXISTS (SELECT 1 FROM orders o WHERE o.id = order_events.order_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM orders o WHERE o.id = order_events.order_id));
-
-ALTER TABLE bill_splits ENABLE ROW LEVEL SECURITY;
-CREATE POLICY bill_splits_tenant_scope ON bill_splits
-    USING (EXISTS (SELECT 1 FROM orders o WHERE o.id = bill_splits.order_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM orders o WHERE o.id = bill_splits.order_id));
-
-ALTER TABLE tip_pool_entries ENABLE ROW LEVEL SECURITY;
-CREATE POLICY tip_pool_entries_tenant_scope ON tip_pool_entries
-    USING (EXISTS (SELECT 1 FROM shifts s WHERE s.id = tip_pool_entries.shift_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM shifts s WHERE s.id = tip_pool_entries.shift_id));
-
-ALTER TABLE voice_turns ENABLE ROW LEVEL SECURITY;
-CREATE POLICY voice_turns_tenant_scope ON voice_turns
-    USING (EXISTS (SELECT 1 FROM voice_sessions vs WHERE vs.id = voice_turns.session_id))
-    WITH CHECK (EXISTS (SELECT 1 FROM voice_sessions vs WHERE vs.id = voice_turns.session_id));
-
--- Exceptions (service-owned, no branch/org column):
---   permissions     — global read-only catalog; writes are migrations only.
---   webhook_events  — provider intake, reachable only from the api webhook role.
---   outbox_events   — relay reads across branches; reachable only from api/worker.
-
--- ---------------------------------------------------------------------------
--- 13. GUEST-FACING READ MODEL (CUS-01/02/10)
--- SECURITY DEFINER, bounded surface: one active branch + one table QR token.
--- Bypasses RLS deliberately; never expose this to an authenticated staff token.
--- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION guest_menu(
-    p_branch_code citext,
-    p_table_code text,
-    p_locale text DEFAULT 'en'
-) RETURNS jsonb
-LANGUAGE sql
-SECURITY DEFINER
-SET search_path = public, pg_temp
-AS $$
+-- Generated by `pnpm db:schema:export`; do not edit by hand (ADR-011).
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;
+CREATE EXTENSION IF NOT EXISTS citext WITH SCHEMA public;
+
+--
+-- PostgreSQL database dump
+--
+
+
+-- Dumped from database version 16.16
+-- Dumped by pg_dump version 16.16
+
+SET statement_timeout = 0;
+SET lock_timeout = 0;
+SET idle_in_transaction_session_timeout = 0;
+SET client_encoding = 'UTF8';
+SET standard_conforming_strings = on;
+SELECT pg_catalog.set_config('search_path', '', false);
+SET check_function_bodies = false;
+SET xmloption = content;
+SET client_min_messages = warning;
+SET row_security = off;
+
+--
+-- Name: public; Type: SCHEMA; Schema: -; Owner: -
+--
+
+CREATE SCHEMA IF NOT EXISTS public;
+
+
+--
+-- Name: guest_menu(public.citext, text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.guest_menu(p_branch_code public.citext, p_table_code text, p_locale text DEFAULT 'en'::text) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
     WITH active AS (
         SELECT b.id AS branch_id,
                b.org_id,
@@ -977,39 +101,15 @@ AS $$
     FROM active a
 $$;
 
--- --- Phase 2 session lookups (SECURITY DEFINER) ------------------------------
--- Login and QR bootstrap run before tenant context exists, so RLS returns no rows.
-CREATE OR REPLACE FUNCTION rms_guest_session_lookup(p_qr_token text)
-RETURNS jsonb
-LANGUAGE sql
-SECURITY DEFINER
-SET search_path = public, pg_temp
-AS $$
-    SELECT jsonb_build_object(
-        'org_id', b.org_id,
-        'branch_id', b.id,
-        'branch_code', b.code,
-        'branch_name', b.name,
-        'locale', b.locale,
-        'currency', o.currency,
-        'timezone', o.timezone,
-        'menu_version', b.menu_version,
-        'table_id', t.id,
-        'table_label', t.label,
-        'table_status', t.status
-    )
-    FROM restaurant_tables t
-    JOIN branches b ON b.id = t.branch_id AND b.is_active
-    JOIN organizations o ON o.id = b.org_id
-    WHERE t.qr_token = p_qr_token
-$$;
 
-CREATE OR REPLACE FUNCTION rms_auth_lookup(p_email citext)
-RETURNS jsonb
-LANGUAGE sql
-SECURITY DEFINER
-SET search_path = public, pg_temp
-AS $$
+--
+-- Name: rms_auth_lookup(public.citext); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rms_auth_lookup(p_email public.citext) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
     SELECT jsonb_build_object(
         'staff_id', s.id,
         'org_id', s.org_id,
@@ -1038,12 +138,91 @@ AS $$
     WHERE s.email = p_email
 $$;
 
-CREATE OR REPLACE FUNCTION rms_guest_session_lookup_by_id(p_id uuid)
-RETURNS jsonb
-LANGUAGE sql
-SECURITY DEFINER
-SET search_path = public, pg_temp
-AS $$
+
+--
+-- Name: rms_branch_scope(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rms_branch_scope(p_branch_id uuid) RETURNS jsonb
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+    SELECT jsonb_build_object(
+        'org_id', b.org_id,
+        'branch_id', b.id,
+        'locale', b.locale,
+        'currency', o.currency,
+        'timezone', o.timezone,
+        'voice_config', b.voice_config,
+        'name', b.name
+    )
+    FROM branches b
+    JOIN organizations o ON o.id = b.org_id
+    WHERE b.id = p_branch_id AND b.is_active
+$$;
+
+
+--
+-- Name: rms_current_branch_ids(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rms_current_branch_ids() RETURNS uuid[]
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT COALESCE(
+        string_to_array(NULLIF(current_setting('rms.branch_ids', true), ''), ',')::uuid[],
+        ARRAY[]::uuid[]
+    )
+$$;
+
+
+--
+-- Name: rms_current_org_id(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rms_current_org_id() RETURNS uuid
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT NULLIF(current_setting('rms.org_id', true), '')::uuid
+$$;
+
+
+--
+-- Name: rms_guest_session_lookup(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rms_guest_session_lookup(p_qr_token text) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+    SELECT jsonb_build_object(
+        'org_id', b.org_id,
+        'branch_id', b.id,
+        'branch_code', b.code,
+        'branch_name', b.name,
+        'locale', b.locale,
+        'currency', o.currency,
+        'timezone', o.timezone,
+        'menu_version', b.menu_version,
+        'table_id', t.id,
+        'table_label', t.label,
+        'table_status', t.status
+    )
+    FROM restaurant_tables t
+    JOIN branches b ON b.id = t.branch_id AND b.is_active
+    JOIN organizations o ON o.id = b.org_id
+    WHERE t.qr_token = p_qr_token
+$$;
+
+
+--
+-- Name: rms_guest_session_lookup_by_id(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rms_guest_session_lookup_by_id(p_id uuid) RETURNS jsonb
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
     SELECT jsonb_build_object(
         'session_id', gs.id,
         'org_id', b.org_id,
@@ -1063,39 +242,29 @@ AS $$
     WHERE gs.id = p_id
 $$;
 
--- --- Phase 3 worker + retention helpers --------------------------------------
--- The worker runs as rms_app (no BYPASSRLS) and consumes events that carry only
--- branch_id. It needs the owning org to set `rms.org_id`; this bounded function
--- returns exactly one branch's scope and nothing else (ADR-004).
-CREATE OR REPLACE FUNCTION rms_branch_scope(p_branch_id uuid)
-RETURNS jsonb
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path = public, pg_temp
-AS $$
-    SELECT jsonb_build_object(
-        'org_id', b.org_id,
-        'branch_id', b.id,
-        'locale', b.locale,
-        'currency', o.currency,
-        'timezone', o.timezone,
-        'voice_config', b.voice_config,
-        'name', b.name
-    )
-    FROM branches b
-    JOIN organizations o ON o.id = b.org_id
-    WHERE b.id = p_branch_id AND b.is_active
+
+--
+-- Name: rms_notify_outbox(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rms_notify_outbox() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM pg_notify('rms_outbox', NEW.id::text);
+    RETURN NEW;
+END
 $$;
 
--- Retention jobs are the only cross-tenant deletes. They live behind bounded
--- SECURITY DEFINER functions so the runtime role never needs BYPASSRLS.
-CREATE OR REPLACE FUNCTION rms_prune_outbox(p_days int DEFAULT 7)
-RETURNS bigint
-LANGUAGE sql
-SECURITY DEFINER
-SET search_path = public, pg_temp
-AS $$
+
+--
+-- Name: rms_prune_outbox(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rms_prune_outbox(p_days integer DEFAULT 7) RETURNS bigint
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
     WITH deleted AS (
         DELETE FROM outbox_events
         WHERE published_at IS NOT NULL
@@ -1105,12 +274,15 @@ AS $$
     SELECT count(*)::bigint FROM deleted
 $$;
 
-CREATE OR REPLACE FUNCTION rms_prune_voice_turns(p_default_days int DEFAULT 30)
-RETURNS bigint
-LANGUAGE sql
-SECURITY DEFINER
-SET search_path = public, pg_temp
-AS $$
+
+--
+-- Name: rms_prune_voice_turns(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rms_prune_voice_turns(p_default_days integer DEFAULT 30) RETURNS bigint
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
     WITH deleted AS (
         DELETE FROM voice_turns vt
         USING voice_sessions vs, branches b
@@ -1128,30 +300,37 @@ AS $$
     SELECT count(*)::bigint FROM deleted
 $$;
 
--- LISTEN/NOTIFY fast path for the worker relay (ADR-003). Polling remains the
--- correctness path; the notification only shortens commit → stream latency.
-CREATE OR REPLACE FUNCTION rms_notify_outbox()
-RETURNS trigger
-LANGUAGE plpgsql
-AS $$
+
+--
+-- Name: rms_uuid_v7(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rms_uuid_v7() RETURNS uuid
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    unix_ts_ms bytea;
+    rand_bytes bytea;
+    uuid_bytes bytea;
 BEGIN
-    PERFORM pg_notify('rms_outbox', NEW.id::text);
-    RETURN NEW;
-END
+    unix_ts_ms := substring(int8send((extract(epoch FROM clock_timestamp()) * 1000)::bigint) FROM 3);
+    rand_bytes := gen_random_bytes(10);
+    uuid_bytes := unix_ts_ms || rand_bytes;
+    uuid_bytes := set_byte(uuid_bytes, 6, (get_byte(uuid_bytes, 6) & 15) | 112);
+    uuid_bytes := set_byte(uuid_bytes, 8, (get_byte(uuid_bytes, 8) & 63) | 128);
+    RETURN encode(uuid_bytes, 'hex')::uuid;
+END;
 $$;
 
-DROP TRIGGER IF EXISTS trg_outbox_notify ON outbox_events;
-CREATE TRIGGER trg_outbox_notify
-AFTER INSERT ON outbox_events
-FOR EACH ROW EXECUTE FUNCTION rms_notify_outbox();
 
-CREATE OR REPLACE FUNCTION rms_voice_session_lookup(p_session_id uuid)
-RETURNS jsonb
-LANGUAGE sql
-STABLE
-SECURITY DEFINER
-SET search_path = public, pg_temp
-AS $$
+--
+-- Name: rms_voice_session_lookup(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rms_voice_session_lookup(p_session_id uuid) RETURNS jsonb
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
     SELECT jsonb_build_object(
         'session_id', vs.id,
         'org_id', b.org_id,
@@ -1170,24 +349,3387 @@ AS $$
     WHERE vs.id = p_session_id
 $$;
 
--- --- Grants for the runtime role (skipped when the role is absent) ----------
-DO $$
-BEGIN
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rms_app') THEN
-        GRANT USAGE ON SCHEMA public TO rms_app;
-        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO rms_app;
-        GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO rms_app;
-        GRANT EXECUTE ON FUNCTION rms_current_org_id() TO rms_app;
-        GRANT EXECUTE ON FUNCTION rms_current_branch_ids() TO rms_app;
-        GRANT EXECUTE ON FUNCTION guest_menu(citext, text, text) TO rms_app;
-        GRANT EXECUTE ON FUNCTION rms_guest_session_lookup(text) TO rms_app;
-        GRANT EXECUTE ON FUNCTION rms_auth_lookup(citext) TO rms_app;
-        GRANT EXECUTE ON FUNCTION rms_guest_session_lookup_by_id(uuid) TO rms_app;
-        GRANT EXECUTE ON FUNCTION rms_branch_scope(uuid) TO rms_app;
-        GRANT EXECUTE ON FUNCTION rms_prune_outbox(int) TO rms_app;
-        GRANT EXECUTE ON FUNCTION rms_prune_voice_turns(int) TO rms_app;
-        GRANT EXECUTE ON FUNCTION rms_voice_session_lookup(uuid) TO rms_app;
-    END IF;
-END
-$$;
+
+SET default_tablespace = '';
+
+SET default_table_access_method = heap;
+
+--
+-- Name: audit_logs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_logs (
+    id bigint NOT NULL,
+    org_id uuid NOT NULL,
+    branch_id uuid,
+    actor_id uuid,
+    actor_role text,
+    action text NOT NULL,
+    entity text NOT NULL,
+    entity_id text,
+    before jsonb,
+    after jsonb,
+    ip inet,
+    request_id text,
+    trace_id text,
+    occurred_at timestamp(6) with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: audit_logs_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.audit_logs_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: audit_logs_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.audit_logs_id_seq OWNED BY public.audit_logs.id;
+
+
+--
+-- Name: bill_splits; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.bill_splits (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    order_id uuid NOT NULL,
+    label text NOT NULL,
+    share_amount numeric(12,2) NOT NULL,
+    payment_id uuid,
+    status text DEFAULT 'pending'::text NOT NULL,
+    CONSTRAINT bill_splits_amount_check CHECK ((share_amount > (0)::numeric)),
+    CONSTRAINT bill_splits_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'paid'::text, 'failed'::text])))
+);
+
+
+--
+-- Name: branch_inventory; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.branch_inventory (
+    branch_id uuid NOT NULL,
+    ingredient_id uuid NOT NULL,
+    qty_on_hand numeric(12,3) DEFAULT '0'::numeric NOT NULL,
+    reorder_level numeric(12,3) DEFAULT '0'::numeric NOT NULL,
+    updated_at timestamp(6) with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: branch_menu_overrides; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.branch_menu_overrides (
+    branch_id uuid NOT NULL,
+    menu_item_id uuid NOT NULL,
+    price_override numeric(12,2),
+    is_available boolean DEFAULT true NOT NULL,
+    is_hidden boolean DEFAULT false NOT NULL,
+    available_count integer,
+    sold_out_at timestamp(6) with time zone,
+    sold_out_by uuid,
+    restored_at timestamp(6) with time zone,
+    reason text,
+    updated_at timestamp(6) with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: branch_payment_methods; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.branch_payment_methods (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    label text NOT NULL,
+    account_name text,
+    account_number text,
+    note text,
+    qr_image text NOT NULL,
+    is_active boolean DEFAULT true NOT NULL,
+    sort integer DEFAULT 0 NOT NULL,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT branch_payment_methods_qr_size_check CHECK ((length(qr_image) <= 131072))
+);
+
+
+--
+-- Name: branches; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.branches (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    org_id uuid NOT NULL,
+    code public.citext NOT NULL,
+    name text NOT NULL,
+    locale text DEFAULT 'en'::text NOT NULL,
+    supported_locales text[] DEFAULT '{}'::text[] NOT NULL,
+    timezone text DEFAULT 'Asia/Dhaka'::text NOT NULL,
+    tax_rate numeric(5,2) DEFAULT '0'::numeric NOT NULL,
+    service_charge_rate numeric(5,2) DEFAULT '0'::numeric NOT NULL,
+    voice_persona_name text,
+    voice_persona_avatar_url text,
+    voice_config jsonb DEFAULT '{}'::jsonb NOT NULL,
+    voice_config_version integer DEFAULT 1 NOT NULL,
+    menu_version bigint DEFAULT 1 NOT NULL,
+    address jsonb DEFAULT '{}'::jsonb NOT NULL,
+    is_active boolean DEFAULT true NOT NULL,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: cart_drafts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cart_drafts (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    guest_session_id uuid NOT NULL,
+    table_id uuid,
+    status text DEFAULT 'open'::text NOT NULL,
+    version integer DEFAULT 0 NOT NULL,
+    allergy_flags text[] DEFAULT '{}'::text[] NOT NULL,
+    currency character(3) DEFAULT 'BDT'::bpchar NOT NULL,
+    tax_rate numeric(5,2) DEFAULT '0'::numeric NOT NULL,
+    service_charge_rate numeric(5,2) DEFAULT '0'::numeric NOT NULL,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp(6) with time zone NOT NULL,
+    CONSTRAINT cart_drafts_status_check CHECK ((status = ANY (ARRAY['open'::text, 'converted'::text, 'abandoned'::text, 'expired'::text])))
+);
+
+
+--
+-- Name: cart_item_modifiers; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cart_item_modifiers (
+    cart_item_id uuid NOT NULL,
+    modifier_id uuid NOT NULL,
+    name_snapshot text NOT NULL,
+    price_delta_snapshot numeric(12,2) DEFAULT '0'::numeric NOT NULL
+);
+
+
+--
+-- Name: cart_items; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.cart_items (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    cart_id uuid NOT NULL,
+    branch_id uuid NOT NULL,
+    menu_item_id uuid NOT NULL,
+    line_no integer NOT NULL,
+    name_snapshot text NOT NULL,
+    unit_price_snapshot numeric(12,2) NOT NULL,
+    qty integer NOT NULL,
+    notes text,
+    station text DEFAULT 'expo'::text NOT NULL,
+    status text DEFAULT 'active'::text NOT NULL,
+    allergy_callout text,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT cart_items_qty_check CHECK ((qty > 0)),
+    CONSTRAINT cart_items_status_check CHECK ((status = ANY (ARRAY['active'::text, 'unavailable'::text])))
+);
+
+
+--
+-- Name: floor_zones; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.floor_zones (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    name text NOT NULL,
+    sort integer DEFAULT 0 NOT NULL
+);
+
+
+--
+-- Name: guest_sessions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.guest_sessions (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    table_id uuid,
+    token text NOT NULL,
+    locale text DEFAULT 'en'::text NOT NULL,
+    status text DEFAULT 'open'::text NOT NULL,
+    ended_at timestamp(6) with time zone,
+    close_reason text,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    last_seen_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT guest_sessions_status_check CHECK ((status = ANY (ARRAY['open'::text, 'closed'::text, 'expired'::text])))
+);
+
+
+--
+-- Name: guests; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.guests (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    org_id uuid NOT NULL,
+    email public.citext,
+    phone text,
+    full_name text,
+    segment text DEFAULT 'new'::text NOT NULL,
+    total_visits integer DEFAULT 0 NOT NULL,
+    total_spend numeric(12,2) DEFAULT '0'::numeric NOT NULL,
+    last_visit_at timestamp(6) with time zone,
+    notes text,
+    consent_contact boolean DEFAULT false NOT NULL,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT guests_segment_check CHECK ((segment = ANY (ARRAY['new'::text, 'regular'::text, 'lapsed'::text, 'vip'::text])))
+);
+
+
+--
+-- Name: human_help_requests; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.human_help_requests (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    table_id uuid NOT NULL,
+    order_id uuid,
+    voice_session_id uuid,
+    source text DEFAULT 'guest'::text NOT NULL,
+    priority text DEFAULT 'normal'::text NOT NULL,
+    reason text,
+    status text DEFAULT 'requested'::text NOT NULL,
+    requested_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    acknowledged_by uuid,
+    acknowledged_at timestamp(6) with time zone,
+    resolved_at timestamp(6) with time zone,
+    CONSTRAINT human_help_requests_priority_check CHECK ((priority = ANY (ARRAY['low'::text, 'normal'::text, 'urgent'::text]))),
+    CONSTRAINT human_help_requests_source_check CHECK ((source = ANY (ARRAY['guest'::text, 'voice'::text, 'staff'::text, 'kiosk'::text]))),
+    CONSTRAINT human_help_requests_status_check CHECK ((status = ANY (ARRAY['requested'::text, 'acknowledged'::text, 'resolved'::text])))
+);
+
+
+--
+-- Name: ingredients; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ingredients (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    org_id uuid NOT NULL,
+    supplier_id uuid,
+    name text NOT NULL,
+    unit text NOT NULL,
+    cost_per_unit numeric(12,4) DEFAULT '0'::numeric NOT NULL,
+    is_active boolean DEFAULT true NOT NULL
+);
+
+
+--
+-- Name: inventory_movements; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.inventory_movements (
+    id bigint NOT NULL,
+    branch_id uuid NOT NULL,
+    ingredient_id uuid NOT NULL,
+    delta numeric(12,3) NOT NULL,
+    movement_type text NOT NULL,
+    reference jsonb DEFAULT '{}'::jsonb NOT NULL,
+    occurred_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    staff_id uuid,
+    CONSTRAINT inventory_movements_type_check CHECK ((movement_type = ANY (ARRAY['purchase'::text, 'sale'::text, 'waste'::text, 'adjustment'::text, 'transfer'::text])))
+)
+WITH (fillfactor='90');
+
+
+--
+-- Name: inventory_movements_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.inventory_movements_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: inventory_movements_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.inventory_movements_id_seq OWNED BY public.inventory_movements.id;
+
+
+--
+-- Name: loyalty_accounts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.loyalty_accounts (
+    org_id uuid NOT NULL,
+    guest_id uuid NOT NULL,
+    points integer DEFAULT 0 NOT NULL,
+    tier text DEFAULT 'bronze'::text NOT NULL,
+    CONSTRAINT loyalty_accounts_tier_check CHECK ((tier = ANY (ARRAY['bronze'::text, 'silver'::text, 'gold'::text])))
+);
+
+
+--
+-- Name: loyalty_transactions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.loyalty_transactions (
+    id bigint NOT NULL,
+    org_id uuid NOT NULL,
+    account_id uuid NOT NULL,
+    delta integer NOT NULL,
+    reason text NOT NULL,
+    order_id uuid,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: loyalty_transactions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.loyalty_transactions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: loyalty_transactions_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.loyalty_transactions_id_seq OWNED BY public.loyalty_transactions.id;
+
+
+--
+-- Name: manager_approvals; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.manager_approvals (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    order_id uuid NOT NULL,
+    requested_by uuid NOT NULL,
+    approved_by uuid,
+    action text NOT NULL,
+    payload jsonb DEFAULT '{}'::jsonb NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    decided_at timestamp(6) with time zone,
+    CONSTRAINT manager_approvals_action_check CHECK ((action = ANY (ARRAY['void_item'::text, 'comp_item'::text, 'void_order'::text, 'discount'::text, 'reprint'::text]))),
+    CONSTRAINT manager_approvals_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'approved'::text, 'rejected'::text])))
+);
+
+
+--
+-- Name: menu_categories; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.menu_categories (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    org_id uuid NOT NULL,
+    parent_id uuid,
+    name_i18n jsonb NOT NULL,
+    sort integer DEFAULT 0 NOT NULL,
+    is_active boolean DEFAULT true NOT NULL
+);
+
+
+--
+-- Name: menu_item_modifier_groups; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.menu_item_modifier_groups (
+    menu_item_id uuid NOT NULL,
+    group_id uuid NOT NULL,
+    sort integer DEFAULT 0 NOT NULL
+);
+
+
+--
+-- Name: menu_items; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.menu_items (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    org_id uuid NOT NULL,
+    category_id uuid NOT NULL,
+    slug public.citext NOT NULL,
+    name_i18n jsonb NOT NULL,
+    description_i18n jsonb DEFAULT '{}'::jsonb NOT NULL,
+    image_url text,
+    base_price numeric(12,2) NOT NULL,
+    dietary_tags text[] DEFAULT '{}'::text[] NOT NULL,
+    allergens text[] DEFAULT '{}'::text[] NOT NULL,
+    prep_station text DEFAULT 'expo'::text NOT NULL,
+    prep_minutes integer DEFAULT 10 NOT NULL,
+    is_active boolean DEFAULT true NOT NULL,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT menu_items_base_price_check CHECK ((base_price >= (0)::numeric)),
+    CONSTRAINT menu_items_prep_station_check CHECK ((prep_station = ANY (ARRAY['grill'::text, 'fry'::text, 'cold'::text, 'bar'::text, 'pastry'::text, 'expo'::text])))
+);
+
+
+--
+-- Name: modifier_groups; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.modifier_groups (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    org_id uuid NOT NULL,
+    name_i18n jsonb NOT NULL,
+    min_select integer DEFAULT 0 NOT NULL,
+    max_select integer DEFAULT 1 NOT NULL,
+    is_required boolean DEFAULT false NOT NULL
+);
+
+
+--
+-- Name: modifiers; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.modifiers (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    group_id uuid NOT NULL,
+    name_i18n jsonb NOT NULL,
+    price_delta numeric(12,2) DEFAULT '0'::numeric NOT NULL,
+    dietary_tags text[] DEFAULT '{}'::text[] NOT NULL,
+    allergens text[] DEFAULT '{}'::text[] NOT NULL,
+    is_available boolean DEFAULT true NOT NULL,
+    is_default boolean DEFAULT false NOT NULL,
+    sort integer DEFAULT 0 NOT NULL
+);
+
+
+--
+-- Name: order_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.order_events (
+    id bigint NOT NULL,
+    order_id uuid NOT NULL,
+    event_type text NOT NULL,
+    actor_type text NOT NULL,
+    actor_id text,
+    payload jsonb DEFAULT '{}'::jsonb NOT NULL,
+    occurred_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT order_events_actor_type_check CHECK ((actor_type = ANY (ARRAY['guest'::text, 'staff'::text, 'system'::text, 'voice_agent'::text])))
+);
+
+
+--
+-- Name: order_events_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.order_events_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: order_events_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.order_events_id_seq OWNED BY public.order_events.id;
+
+
+--
+-- Name: order_item_modifiers; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.order_item_modifiers (
+    order_item_id uuid NOT NULL,
+    modifier_id uuid NOT NULL,
+    name_snapshot text NOT NULL,
+    price_delta_snapshot numeric(12,2) DEFAULT '0'::numeric NOT NULL
+);
+
+
+--
+-- Name: order_items; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.order_items (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    order_id uuid NOT NULL,
+    menu_item_id uuid NOT NULL,
+    line_no integer NOT NULL,
+    name_snapshot text NOT NULL,
+    unit_price_snapshot numeric(12,2) NOT NULL,
+    qty integer NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    station text DEFAULT 'expo'::text NOT NULL,
+    notes text,
+    allergy_callout text,
+    allergen_snapshot text[] DEFAULT '{}'::text[] NOT NULL,
+    void_reason text,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT order_items_qty_check CHECK ((qty > 0)),
+    CONSTRAINT order_items_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'fired'::text, 'preparing'::text, 'ready'::text, 'served'::text, 'voided'::text])))
+);
+
+
+--
+-- Name: orders; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.orders (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    table_id uuid,
+    guest_session_id uuid,
+    guest_id uuid,
+    order_no text NOT NULL,
+    business_date date DEFAULT CURRENT_DATE NOT NULL,
+    channel text NOT NULL,
+    status text DEFAULT 'draft'::text NOT NULL,
+    subtotal numeric(12,2) DEFAULT '0'::numeric NOT NULL,
+    tax_amount numeric(12,2) DEFAULT '0'::numeric NOT NULL,
+    service_charge numeric(12,2) DEFAULT '0'::numeric NOT NULL,
+    discount_amount numeric(12,2) DEFAULT '0'::numeric NOT NULL,
+    total numeric(12,2) DEFAULT '0'::numeric NOT NULL,
+    currency character(3) DEFAULT 'BDT'::bpchar NOT NULL,
+    allergy_flags text[] DEFAULT '{}'::text[] NOT NULL,
+    server_staff_id uuid,
+    placed_at timestamp(6) with time zone,
+    fired_at timestamp(6) with time zone,
+    closed_at timestamp(6) with time zone,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT orders_channel_check CHECK ((channel = ANY (ARRAY['qr'::text, 'waiter'::text, 'voice'::text]))),
+    CONSTRAINT orders_status_check CHECK ((status = ANY (ARRAY['draft'::text, 'placed'::text, 'fired'::text, 'partially_ready'::text, 'ready'::text, 'served'::text, 'closed'::text, 'voided'::text, 'unpaid'::text]))),
+    CONSTRAINT orders_total_check CHECK ((total >= (0)::numeric))
+);
+
+
+--
+-- Name: org_settings; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.org_settings (
+    org_id uuid NOT NULL,
+    key text NOT NULL,
+    value jsonb NOT NULL,
+    updated_at timestamp(6) with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: organizations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.organizations (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    name text NOT NULL,
+    slug public.citext NOT NULL,
+    currency character(3) DEFAULT 'BDT'::bpchar NOT NULL,
+    timezone text DEFAULT 'Asia/Dhaka'::text NOT NULL,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp(6) with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: outbox_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.outbox_events (
+    id bigint NOT NULL,
+    branch_id uuid,
+    aggregate_type text NOT NULL,
+    aggregate_id text NOT NULL,
+    event_type text NOT NULL,
+    payload jsonb NOT NULL,
+    traceparent text,
+    occurred_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    published_at timestamp(6) with time zone
+);
+
+
+--
+-- Name: outbox_events_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.outbox_events_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: outbox_events_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.outbox_events_id_seq OWNED BY public.outbox_events.id;
+
+
+--
+-- Name: payments; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.payments (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    order_id uuid NOT NULL,
+    branch_id uuid NOT NULL,
+    provider text NOT NULL,
+    provider_ref text,
+    method text NOT NULL,
+    amount numeric(12,2) NOT NULL,
+    tip_amount numeric(12,2) DEFAULT '0'::numeric NOT NULL,
+    currency character(3) DEFAULT 'BDT'::bpchar NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    receipt_url text,
+    customer_reference text,
+    claimed_at timestamp(6) with time zone,
+    decided_by uuid,
+    decision_note text,
+    captured_at timestamp(6) with time zone,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT payments_amount_check CHECK ((amount >= (0)::numeric)),
+    CONSTRAINT payments_method_check CHECK ((method = ANY (ARRAY['card'::text, 'upi_qr'::text, 'wallet'::text, 'cash'::text]))),
+    CONSTRAINT payments_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'authorized'::text, 'captured'::text, 'failed'::text, 'refunded'::text]))),
+    CONSTRAINT payments_tip_check CHECK ((tip_amount >= (0)::numeric))
+);
+
+
+--
+-- Name: permissions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.permissions (
+    id text NOT NULL,
+    description text NOT NULL
+);
+
+
+--
+-- Name: print_jobs; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.print_jobs (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    order_id uuid,
+    kind text NOT NULL,
+    station text,
+    status text DEFAULT 'queued'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    printer_target text,
+    payload_hash text,
+    requested_by uuid,
+    error text,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    printed_at timestamp(6) with time zone,
+    CONSTRAINT print_jobs_kind_check CHECK ((kind = ANY (ARRAY['kot_new'::text, 'kot_add'::text, 'kot_reprint'::text, 'receipt'::text]))),
+    CONSTRAINT print_jobs_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'printing'::text, 'printed'::text, 'partial'::text, 'failed'::text, 'skipped'::text])))
+);
+
+
+--
+-- Name: purchase_order_items; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_order_items (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    po_id uuid NOT NULL,
+    ingredient_id uuid NOT NULL,
+    qty_ordered numeric(12,3) NOT NULL,
+    qty_received numeric(12,3) DEFAULT '0'::numeric NOT NULL,
+    unit_cost numeric(12,4) NOT NULL
+);
+
+
+--
+-- Name: purchase_orders; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_orders (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    supplier_id uuid NOT NULL,
+    status text DEFAULT 'draft'::text NOT NULL,
+    total numeric(12,2) DEFAULT '0'::numeric NOT NULL,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    received_at timestamp(6) with time zone,
+    CONSTRAINT purchase_orders_status_check CHECK ((status = ANY (ARRAY['draft'::text, 'sent'::text, 'received'::text, 'cancelled'::text])))
+);
+
+
+--
+-- Name: recipe_items; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.recipe_items (
+    recipe_id uuid NOT NULL,
+    ingredient_id uuid NOT NULL,
+    qty_per_portion numeric(12,4) NOT NULL,
+    CONSTRAINT recipe_items_qty_check CHECK ((qty_per_portion > (0)::numeric))
+);
+
+
+--
+-- Name: recipes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.recipes (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    org_id uuid NOT NULL,
+    menu_item_id uuid NOT NULL,
+    yield_portions integer DEFAULT 1 NOT NULL,
+    is_current boolean DEFAULT true NOT NULL
+);
+
+
+--
+-- Name: refresh_tokens; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.refresh_tokens (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    staff_id uuid NOT NULL,
+    token_hash text NOT NULL,
+    expires_at timestamp(6) with time zone NOT NULL,
+    revoked_at timestamp(6) with time zone,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: reservations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.reservations (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    guest_id uuid,
+    table_id uuid,
+    party_size integer NOT NULL,
+    slot timestamp(6) with time zone NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    source text DEFAULT 'qr'::text NOT NULL,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT reservations_source_check CHECK ((source = ANY (ARRAY['qr'::text, 'phone'::text, 'whatsapp'::text, 'walk_in'::text]))),
+    CONSTRAINT reservations_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'confirmed'::text, 'seated'::text, 'no_show'::text, 'cancelled'::text])))
+);
+
+
+--
+-- Name: restaurant_tables; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.restaurant_tables (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    zone_id uuid,
+    label text NOT NULL,
+    seats integer DEFAULT 2 NOT NULL,
+    shape text DEFAULT 'square'::text NOT NULL,
+    x integer DEFAULT 0 NOT NULL,
+    y integer DEFAULT 0 NOT NULL,
+    status text DEFAULT 'available'::text NOT NULL,
+    qr_token text NOT NULL,
+    CONSTRAINT restaurant_tables_status_check CHECK ((status = ANY (ARRAY['available'::text, 'occupied'::text, 'reserved'::text, 'dirty'::text, 'blocked'::text])))
+);
+
+
+--
+-- Name: reviews; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.reviews (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    order_id uuid,
+    guest_id uuid,
+    rating integer NOT NULL,
+    comment text,
+    channel text DEFAULT 'in_app'::text NOT NULL,
+    status text DEFAULT 'new'::text NOT NULL,
+    recovery_note text,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT reviews_channel_check CHECK ((channel = ANY (ARRAY['in_app'::text, 'google'::text, 'yelp'::text, 'tripadvisor'::text]))),
+    CONSTRAINT reviews_rating_check CHECK (((rating >= 1) AND (rating <= 5))),
+    CONSTRAINT reviews_status_check CHECK ((status = ANY (ARRAY['new'::text, 'replied'::text, 'recovered'::text, 'closed'::text])))
+);
+
+
+--
+-- Name: role_permissions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.role_permissions (
+    role_id uuid NOT NULL,
+    permission_id text NOT NULL
+);
+
+
+--
+-- Name: roles; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.roles (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    org_id uuid NOT NULL,
+    key text NOT NULL,
+    name text NOT NULL
+);
+
+
+--
+-- Name: schedules; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.schedules (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    staff_id uuid NOT NULL,
+    work_date date NOT NULL,
+    start_at time(6) without time zone NOT NULL,
+    end_at time(6) without time zone NOT NULL,
+    role_id uuid
+);
+
+
+--
+-- Name: shifts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.shifts (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    staff_id uuid NOT NULL,
+    opened_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    closed_at timestamp(6) with time zone,
+    opening_float numeric(12,2) DEFAULT '0'::numeric NOT NULL,
+    counted_cash numeric(12,2),
+    expected_cash numeric(12,2),
+    cash_variance numeric(12,2),
+    status text DEFAULT 'open'::text NOT NULL,
+    CONSTRAINT shifts_status_check CHECK ((status = ANY (ARRAY['open'::text, 'closed'::text])))
+);
+
+
+--
+-- Name: staff_branch_roles; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.staff_branch_roles (
+    staff_id uuid NOT NULL,
+    branch_id uuid NOT NULL,
+    role_id uuid NOT NULL
+);
+
+
+--
+-- Name: staff_users; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.staff_users (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    org_id uuid NOT NULL,
+    email public.citext NOT NULL,
+    phone text,
+    full_name text NOT NULL,
+    password_hash text,
+    is_active boolean DEFAULT true NOT NULL,
+    created_at timestamp(6) with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: suppliers; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.suppliers (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    org_id uuid NOT NULL,
+    name text NOT NULL,
+    contact jsonb DEFAULT '{}'::jsonb NOT NULL
+);
+
+
+--
+-- Name: time_entries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.time_entries (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    staff_id uuid NOT NULL,
+    branch_id uuid NOT NULL,
+    clock_in timestamp(6) with time zone NOT NULL,
+    clock_out timestamp(6) with time zone
+);
+
+
+--
+-- Name: tip_pool_entries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.tip_pool_entries (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    shift_id uuid NOT NULL,
+    staff_id uuid NOT NULL,
+    amount numeric(12,2) NOT NULL,
+    CONSTRAINT tip_pool_entries_amount_check CHECK ((amount >= (0)::numeric))
+);
+
+
+--
+-- Name: voice_sessions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.voice_sessions (
+    id uuid DEFAULT public.rms_uuid_v7() NOT NULL,
+    branch_id uuid NOT NULL,
+    table_id uuid,
+    guest_session_id uuid,
+    locale text NOT NULL,
+    persona_name text,
+    llm_model text,
+    outcome text,
+    drop_off_stage text,
+    handoff_reason text,
+    turn_count integer DEFAULT 0 NOT NULL,
+    stt_confidence_avg numeric(4,3),
+    first_audio_ms integer,
+    total_latency_ms integer,
+    orders_placed integer DEFAULT 0 NOT NULL,
+    cart_value numeric(12,2) DEFAULT '0'::numeric NOT NULL,
+    started_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    ended_at timestamp(6) with time zone,
+    consent_recording boolean DEFAULT false NOT NULL,
+    CONSTRAINT voice_sessions_locale_check CHECK ((locale = ANY (ARRAY['en'::text, 'bn'::text]))),
+    CONSTRAINT voice_sessions_outcome_check CHECK ((outcome = ANY (ARRAY['converted'::text, 'abandoned'::text, 'handoff'::text, 'error'::text])))
+);
+
+
+--
+-- Name: voice_turns; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.voice_turns (
+    id bigint NOT NULL,
+    session_id uuid NOT NULL,
+    turn_idx integer NOT NULL,
+    role text NOT NULL,
+    text text NOT NULL,
+    intent text,
+    tool_calls jsonb DEFAULT '[]'::jsonb NOT NULL,
+    tool_call_count integer DEFAULT 0 NOT NULL,
+    stt_confidence numeric(4,3),
+    first_audio_ms integer,
+    latency_ms jsonb DEFAULT '{}'::jsonb NOT NULL,
+    error_code text,
+    occurred_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT voice_turns_role_check CHECK ((role = ANY (ARRAY['guest'::text, 'agent'::text])))
+);
+
+
+--
+-- Name: voice_turns_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.voice_turns_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: voice_turns_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.voice_turns_id_seq OWNED BY public.voice_turns.id;
+
+
+--
+-- Name: webhook_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.webhook_events (
+    provider text NOT NULL,
+    event_id text NOT NULL,
+    payload jsonb NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    last_error text,
+    received_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    processed_at timestamp(6) with time zone,
+    CONSTRAINT webhook_events_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'processed'::text, 'failed'::text])))
+);
+
+
+--
+-- Name: audit_logs id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_logs ALTER COLUMN id SET DEFAULT nextval('public.audit_logs_id_seq'::regclass);
+
+
+--
+-- Name: inventory_movements id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inventory_movements ALTER COLUMN id SET DEFAULT nextval('public.inventory_movements_id_seq'::regclass);
+
+
+--
+-- Name: loyalty_transactions id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.loyalty_transactions ALTER COLUMN id SET DEFAULT nextval('public.loyalty_transactions_id_seq'::regclass);
+
+
+--
+-- Name: order_events id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.order_events ALTER COLUMN id SET DEFAULT nextval('public.order_events_id_seq'::regclass);
+
+
+--
+-- Name: outbox_events id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.outbox_events ALTER COLUMN id SET DEFAULT nextval('public.outbox_events_id_seq'::regclass);
+
+
+--
+-- Name: voice_turns id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.voice_turns ALTER COLUMN id SET DEFAULT nextval('public.voice_turns_id_seq'::regclass);
+
+
+--
+-- Name: audit_logs audit_logs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_logs
+    ADD CONSTRAINT audit_logs_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: bill_splits bill_splits_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bill_splits
+    ADD CONSTRAINT bill_splits_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: branch_inventory branch_inventory_branch_id_ingredient_id_pk; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.branch_inventory
+    ADD CONSTRAINT branch_inventory_branch_id_ingredient_id_pk PRIMARY KEY (branch_id, ingredient_id);
+
+
+--
+-- Name: branch_menu_overrides branch_menu_overrides_branch_id_menu_item_id_pk; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.branch_menu_overrides
+    ADD CONSTRAINT branch_menu_overrides_branch_id_menu_item_id_pk PRIMARY KEY (branch_id, menu_item_id);
+
+
+--
+-- Name: branch_payment_methods branch_payment_methods_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.branch_payment_methods
+    ADD CONSTRAINT branch_payment_methods_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: branches branches_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.branches
+    ADD CONSTRAINT branches_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: cart_drafts cart_drafts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cart_drafts
+    ADD CONSTRAINT cart_drafts_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: cart_item_modifiers cart_item_modifiers_cart_item_id_modifier_id_pk; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cart_item_modifiers
+    ADD CONSTRAINT cart_item_modifiers_cart_item_id_modifier_id_pk PRIMARY KEY (cart_item_id, modifier_id);
+
+
+--
+-- Name: cart_items cart_items_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cart_items
+    ADD CONSTRAINT cart_items_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: floor_zones floor_zones_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.floor_zones
+    ADD CONSTRAINT floor_zones_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: guest_sessions guest_sessions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.guest_sessions
+    ADD CONSTRAINT guest_sessions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: guests guests_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.guests
+    ADD CONSTRAINT guests_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: human_help_requests human_help_requests_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.human_help_requests
+    ADD CONSTRAINT human_help_requests_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: ingredients ingredients_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingredients
+    ADD CONSTRAINT ingredients_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: inventory_movements inventory_movements_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inventory_movements
+    ADD CONSTRAINT inventory_movements_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: loyalty_accounts loyalty_accounts_org_id_guest_id_pk; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.loyalty_accounts
+    ADD CONSTRAINT loyalty_accounts_org_id_guest_id_pk PRIMARY KEY (org_id, guest_id);
+
+
+--
+-- Name: loyalty_transactions loyalty_transactions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.loyalty_transactions
+    ADD CONSTRAINT loyalty_transactions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: manager_approvals manager_approvals_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.manager_approvals
+    ADD CONSTRAINT manager_approvals_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: menu_categories menu_categories_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.menu_categories
+    ADD CONSTRAINT menu_categories_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: menu_item_modifier_groups menu_item_modifier_groups_menu_item_id_group_id_pk; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.menu_item_modifier_groups
+    ADD CONSTRAINT menu_item_modifier_groups_menu_item_id_group_id_pk PRIMARY KEY (menu_item_id, group_id);
+
+
+--
+-- Name: menu_items menu_items_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.menu_items
+    ADD CONSTRAINT menu_items_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: modifier_groups modifier_groups_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.modifier_groups
+    ADD CONSTRAINT modifier_groups_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: modifiers modifiers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.modifiers
+    ADD CONSTRAINT modifiers_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: order_events order_events_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.order_events
+    ADD CONSTRAINT order_events_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: order_item_modifiers order_item_modifiers_order_item_id_modifier_id_pk; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.order_item_modifiers
+    ADD CONSTRAINT order_item_modifiers_order_item_id_modifier_id_pk PRIMARY KEY (order_item_id, modifier_id);
+
+
+--
+-- Name: order_items order_items_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.order_items
+    ADD CONSTRAINT order_items_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: orders orders_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.orders
+    ADD CONSTRAINT orders_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: org_settings org_settings_org_id_key_pk; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.org_settings
+    ADD CONSTRAINT org_settings_org_id_key_pk PRIMARY KEY (org_id, key);
+
+
+--
+-- Name: organizations organizations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.organizations
+    ADD CONSTRAINT organizations_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: outbox_events outbox_events_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.outbox_events
+    ADD CONSTRAINT outbox_events_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: payments payments_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payments
+    ADD CONSTRAINT payments_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: permissions permissions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.permissions
+    ADD CONSTRAINT permissions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: print_jobs print_jobs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.print_jobs
+    ADD CONSTRAINT print_jobs_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: purchase_order_items purchase_order_items_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_order_items
+    ADD CONSTRAINT purchase_order_items_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: purchase_orders purchase_orders_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_orders
+    ADD CONSTRAINT purchase_orders_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: recipe_items recipe_items_recipe_id_ingredient_id_pk; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recipe_items
+    ADD CONSTRAINT recipe_items_recipe_id_ingredient_id_pk PRIMARY KEY (recipe_id, ingredient_id);
+
+
+--
+-- Name: recipes recipes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recipes
+    ADD CONSTRAINT recipes_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: refresh_tokens refresh_tokens_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.refresh_tokens
+    ADD CONSTRAINT refresh_tokens_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: reservations reservations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reservations
+    ADD CONSTRAINT reservations_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: restaurant_tables restaurant_tables_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.restaurant_tables
+    ADD CONSTRAINT restaurant_tables_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: reviews reviews_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reviews
+    ADD CONSTRAINT reviews_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: role_permissions role_permissions_role_id_permission_id_pk; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.role_permissions
+    ADD CONSTRAINT role_permissions_role_id_permission_id_pk PRIMARY KEY (role_id, permission_id);
+
+
+--
+-- Name: roles roles_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.roles
+    ADD CONSTRAINT roles_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: schedules schedules_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.schedules
+    ADD CONSTRAINT schedules_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: shifts shifts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shifts
+    ADD CONSTRAINT shifts_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: staff_branch_roles staff_branch_roles_staff_id_branch_id_role_id_pk; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.staff_branch_roles
+    ADD CONSTRAINT staff_branch_roles_staff_id_branch_id_role_id_pk PRIMARY KEY (staff_id, branch_id, role_id);
+
+
+--
+-- Name: staff_users staff_users_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.staff_users
+    ADD CONSTRAINT staff_users_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: suppliers suppliers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.suppliers
+    ADD CONSTRAINT suppliers_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: time_entries time_entries_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.time_entries
+    ADD CONSTRAINT time_entries_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: tip_pool_entries tip_pool_entries_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tip_pool_entries
+    ADD CONSTRAINT tip_pool_entries_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: voice_sessions voice_sessions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.voice_sessions
+    ADD CONSTRAINT voice_sessions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: voice_turns voice_turns_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.voice_turns
+    ADD CONSTRAINT voice_turns_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: webhook_events webhook_events_provider_event_id_pk; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.webhook_events
+    ADD CONSTRAINT webhook_events_provider_event_id_pk PRIMARY KEY (provider, event_id);
+
+
+--
+-- Name: idx_audit_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_audit_at ON public.audit_logs USING brin (occurred_at);
+
+
+--
+-- Name: idx_audit_entity; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_audit_entity ON public.audit_logs USING btree (org_id, entity, entity_id);
+
+
+--
+-- Name: idx_bill_splits_order; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_bill_splits_order ON public.bill_splits USING btree (order_id);
+
+
+--
+-- Name: idx_branch_menu_overrides_unavailable; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_branch_menu_overrides_unavailable ON public.branch_menu_overrides USING btree (branch_id) WHERE (is_available = false);
+
+
+--
+-- Name: idx_branch_payment_methods_branch; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_branch_payment_methods_branch ON public.branch_payment_methods USING btree (branch_id, sort);
+
+
+--
+-- Name: idx_branches_org_code; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_branches_org_code ON public.branches USING btree (org_id, code);
+
+
+--
+-- Name: idx_cart_drafts_branch_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_cart_drafts_branch_status ON public.cart_drafts USING btree (branch_id, status);
+
+
+--
+-- Name: idx_cart_drafts_session; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_cart_drafts_session ON public.cart_drafts USING btree (guest_session_id);
+
+
+--
+-- Name: idx_cart_items_cart_line; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_cart_items_cart_line ON public.cart_items USING btree (cart_id, line_no);
+
+
+--
+-- Name: idx_cart_items_cart_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_cart_items_cart_status ON public.cart_items USING btree (cart_id, status);
+
+
+--
+-- Name: idx_guest_sessions_branch_table_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_guest_sessions_branch_table_status ON public.guest_sessions USING btree (branch_id, table_id, status);
+
+
+--
+-- Name: idx_guest_sessions_token; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_guest_sessions_token ON public.guest_sessions USING btree (token);
+
+
+--
+-- Name: idx_guests_org_email; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_guests_org_email ON public.guests USING btree (org_id, email);
+
+
+--
+-- Name: idx_guests_org_phone; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_guests_org_phone ON public.guests USING btree (org_id, phone);
+
+
+--
+-- Name: idx_guests_org_segment; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_guests_org_segment ON public.guests USING btree (org_id, segment);
+
+
+--
+-- Name: idx_human_help_branch_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_human_help_branch_status ON public.human_help_requests USING btree (branch_id, status, requested_at DESC NULLS LAST);
+
+
+--
+-- Name: idx_inv_mov_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_inv_mov_at ON public.inventory_movements USING brin (occurred_at);
+
+
+--
+-- Name: idx_inv_mov_branch_ing; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_inv_mov_branch_ing ON public.inventory_movements USING btree (branch_id, ingredient_id, occurred_at DESC NULLS LAST);
+
+
+--
+-- Name: idx_loyalty_transactions_account; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_loyalty_transactions_account ON public.loyalty_transactions USING btree (org_id, account_id);
+
+
+--
+-- Name: idx_manager_approvals_branch_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_manager_approvals_branch_status ON public.manager_approvals USING btree (branch_id, status);
+
+
+--
+-- Name: idx_menu_items_category; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_menu_items_category ON public.menu_items USING btree (category_id);
+
+
+--
+-- Name: idx_menu_items_org_slug; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_menu_items_org_slug ON public.menu_items USING btree (org_id, slug);
+
+
+--
+-- Name: idx_order_events_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_order_events_at ON public.order_events USING brin (occurred_at);
+
+
+--
+-- Name: idx_order_events_order; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_order_events_order ON public.order_events USING btree (order_id);
+
+
+--
+-- Name: idx_order_items_order_line; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_order_items_order_line ON public.order_items USING btree (order_id, line_no);
+
+
+--
+-- Name: idx_order_items_routing; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_order_items_routing ON public.order_items USING btree (order_id, station, status);
+
+
+--
+-- Name: idx_orders_branch_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_orders_branch_status ON public.orders USING btree (branch_id, status) WHERE (status <> ALL (ARRAY['closed'::text, 'voided'::text]));
+
+
+--
+-- Name: idx_orders_business_day; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_orders_business_day ON public.orders USING btree (branch_id, business_date, order_no);
+
+
+--
+-- Name: idx_organizations_slug; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_organizations_slug ON public.organizations USING btree (slug);
+
+
+--
+-- Name: idx_outbox_occurred; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_outbox_occurred ON public.outbox_events USING btree (occurred_at);
+
+
+--
+-- Name: idx_outbox_pending; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_outbox_pending ON public.outbox_events USING btree (id) WHERE (published_at IS NULL);
+
+
+--
+-- Name: idx_payments_branch_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_payments_branch_status ON public.payments USING btree (branch_id, status);
+
+
+--
+-- Name: idx_payments_order; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_payments_order ON public.payments USING btree (order_id);
+
+
+--
+-- Name: idx_payments_provider_ref; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_payments_provider_ref ON public.payments USING btree (provider, provider_ref);
+
+
+--
+-- Name: idx_print_jobs_branch_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_print_jobs_branch_created ON public.print_jobs USING btree (branch_id, created_at DESC NULLS LAST);
+
+
+--
+-- Name: idx_print_jobs_status_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_print_jobs_status_created ON public.print_jobs USING btree (status, created_at);
+
+
+--
+-- Name: idx_recipes_current_item; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_recipes_current_item ON public.recipes USING btree (menu_item_id) WHERE is_current;
+
+
+--
+-- Name: idx_reservations_branch_slot; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_reservations_branch_slot ON public.reservations USING btree (branch_id, slot);
+
+
+--
+-- Name: idx_reservations_table_slot; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_reservations_table_slot ON public.reservations USING btree (branch_id, table_id, slot) WHERE ((status = ANY (ARRAY['pending'::text, 'confirmed'::text])) AND (table_id IS NOT NULL));
+
+
+--
+-- Name: idx_restaurant_tables_branch_label; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_restaurant_tables_branch_label ON public.restaurant_tables USING btree (branch_id, label);
+
+
+--
+-- Name: idx_restaurant_tables_qr_token; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_restaurant_tables_qr_token ON public.restaurant_tables USING btree (qr_token);
+
+
+--
+-- Name: idx_reviews_branch_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_reviews_branch_created ON public.reviews USING btree (branch_id, created_at DESC NULLS LAST);
+
+
+--
+-- Name: idx_reviews_order; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_reviews_order ON public.reviews USING btree (order_id) WHERE (order_id IS NOT NULL);
+
+
+--
+-- Name: idx_roles_org_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_roles_org_key ON public.roles USING btree (org_id, key);
+
+
+--
+-- Name: idx_schedules_branch_staff_date; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_schedules_branch_staff_date ON public.schedules USING btree (branch_id, staff_id, work_date);
+
+
+--
+-- Name: idx_staff_users_email; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_staff_users_email ON public.staff_users USING btree (email);
+
+
+--
+-- Name: idx_voice_sessions_branch_started; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_voice_sessions_branch_started ON public.voice_sessions USING btree (branch_id, started_at DESC NULLS LAST);
+
+
+--
+-- Name: idx_voice_turns_session_turn; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX idx_voice_turns_session_turn ON public.voice_turns USING btree (session_id, turn_idx);
+
+
+--
+-- Name: idx_webhook_events_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_webhook_events_status ON public.webhook_events USING btree (status, received_at);
+
+
+--
+-- Name: outbox_events trg_outbox_notify; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trg_outbox_notify AFTER INSERT ON public.outbox_events FOR EACH ROW EXECUTE FUNCTION public.rms_notify_outbox();
+
+
+--
+-- Name: audit_logs audit_logs_actor_id_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_logs
+    ADD CONSTRAINT audit_logs_actor_id_staff_users_id_fk FOREIGN KEY (actor_id) REFERENCES public.staff_users(id);
+
+
+--
+-- Name: bill_splits bill_splits_order_id_orders_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bill_splits
+    ADD CONSTRAINT bill_splits_order_id_orders_id_fk FOREIGN KEY (order_id) REFERENCES public.orders(id) ON DELETE CASCADE;
+
+
+--
+-- Name: bill_splits bill_splits_payment_id_payments_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.bill_splits
+    ADD CONSTRAINT bill_splits_payment_id_payments_id_fk FOREIGN KEY (payment_id) REFERENCES public.payments(id);
+
+
+--
+-- Name: branch_inventory branch_inventory_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.branch_inventory
+    ADD CONSTRAINT branch_inventory_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id) ON DELETE CASCADE;
+
+
+--
+-- Name: branch_inventory branch_inventory_ingredient_id_ingredients_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.branch_inventory
+    ADD CONSTRAINT branch_inventory_ingredient_id_ingredients_id_fk FOREIGN KEY (ingredient_id) REFERENCES public.ingredients(id);
+
+
+--
+-- Name: branch_menu_overrides branch_menu_overrides_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.branch_menu_overrides
+    ADD CONSTRAINT branch_menu_overrides_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id) ON DELETE CASCADE;
+
+
+--
+-- Name: branch_menu_overrides branch_menu_overrides_menu_item_id_menu_items_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.branch_menu_overrides
+    ADD CONSTRAINT branch_menu_overrides_menu_item_id_menu_items_id_fk FOREIGN KEY (menu_item_id) REFERENCES public.menu_items(id) ON DELETE CASCADE;
+
+
+--
+-- Name: branch_menu_overrides branch_menu_overrides_sold_out_by_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.branch_menu_overrides
+    ADD CONSTRAINT branch_menu_overrides_sold_out_by_staff_users_id_fk FOREIGN KEY (sold_out_by) REFERENCES public.staff_users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: branch_payment_methods branch_payment_methods_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.branch_payment_methods
+    ADD CONSTRAINT branch_payment_methods_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id) ON DELETE CASCADE;
+
+
+--
+-- Name: branches branches_org_id_organizations_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.branches
+    ADD CONSTRAINT branches_org_id_organizations_id_fk FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: cart_drafts cart_drafts_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cart_drafts
+    ADD CONSTRAINT cart_drafts_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id) ON DELETE CASCADE;
+
+
+--
+-- Name: cart_drafts cart_drafts_guest_session_id_guest_sessions_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cart_drafts
+    ADD CONSTRAINT cart_drafts_guest_session_id_guest_sessions_id_fk FOREIGN KEY (guest_session_id) REFERENCES public.guest_sessions(id) ON DELETE CASCADE;
+
+
+--
+-- Name: cart_drafts cart_drafts_table_id_restaurant_tables_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cart_drafts
+    ADD CONSTRAINT cart_drafts_table_id_restaurant_tables_id_fk FOREIGN KEY (table_id) REFERENCES public.restaurant_tables(id) ON DELETE SET NULL;
+
+
+--
+-- Name: cart_item_modifiers cart_item_modifiers_cart_item_id_cart_items_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cart_item_modifiers
+    ADD CONSTRAINT cart_item_modifiers_cart_item_id_cart_items_id_fk FOREIGN KEY (cart_item_id) REFERENCES public.cart_items(id) ON DELETE CASCADE;
+
+
+--
+-- Name: cart_item_modifiers cart_item_modifiers_modifier_id_modifiers_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cart_item_modifiers
+    ADD CONSTRAINT cart_item_modifiers_modifier_id_modifiers_id_fk FOREIGN KEY (modifier_id) REFERENCES public.modifiers(id);
+
+
+--
+-- Name: cart_items cart_items_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cart_items
+    ADD CONSTRAINT cart_items_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id) ON DELETE CASCADE;
+
+
+--
+-- Name: cart_items cart_items_cart_id_cart_drafts_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cart_items
+    ADD CONSTRAINT cart_items_cart_id_cart_drafts_id_fk FOREIGN KEY (cart_id) REFERENCES public.cart_drafts(id) ON DELETE CASCADE;
+
+
+--
+-- Name: cart_items cart_items_menu_item_id_menu_items_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.cart_items
+    ADD CONSTRAINT cart_items_menu_item_id_menu_items_id_fk FOREIGN KEY (menu_item_id) REFERENCES public.menu_items(id);
+
+
+--
+-- Name: loyalty_transactions fk_loyalty_transactions_account; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.loyalty_transactions
+    ADD CONSTRAINT fk_loyalty_transactions_account FOREIGN KEY (org_id, account_id) REFERENCES public.loyalty_accounts(org_id, guest_id) ON DELETE CASCADE;
+
+
+--
+-- Name: floor_zones floor_zones_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.floor_zones
+    ADD CONSTRAINT floor_zones_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id) ON DELETE CASCADE;
+
+
+--
+-- Name: guest_sessions guest_sessions_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.guest_sessions
+    ADD CONSTRAINT guest_sessions_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id) ON DELETE CASCADE;
+
+
+--
+-- Name: guest_sessions guest_sessions_table_id_restaurant_tables_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.guest_sessions
+    ADD CONSTRAINT guest_sessions_table_id_restaurant_tables_id_fk FOREIGN KEY (table_id) REFERENCES public.restaurant_tables(id) ON DELETE SET NULL;
+
+
+--
+-- Name: guests guests_org_id_organizations_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.guests
+    ADD CONSTRAINT guests_org_id_organizations_id_fk FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: human_help_requests human_help_requests_acknowledged_by_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.human_help_requests
+    ADD CONSTRAINT human_help_requests_acknowledged_by_staff_users_id_fk FOREIGN KEY (acknowledged_by) REFERENCES public.staff_users(id);
+
+
+--
+-- Name: human_help_requests human_help_requests_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.human_help_requests
+    ADD CONSTRAINT human_help_requests_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id);
+
+
+--
+-- Name: human_help_requests human_help_requests_order_id_orders_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.human_help_requests
+    ADD CONSTRAINT human_help_requests_order_id_orders_id_fk FOREIGN KEY (order_id) REFERENCES public.orders(id) ON DELETE SET NULL;
+
+
+--
+-- Name: human_help_requests human_help_requests_table_id_restaurant_tables_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.human_help_requests
+    ADD CONSTRAINT human_help_requests_table_id_restaurant_tables_id_fk FOREIGN KEY (table_id) REFERENCES public.restaurant_tables(id);
+
+
+--
+-- Name: ingredients ingredients_org_id_organizations_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingredients
+    ADD CONSTRAINT ingredients_org_id_organizations_id_fk FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: ingredients ingredients_supplier_id_suppliers_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ingredients
+    ADD CONSTRAINT ingredients_supplier_id_suppliers_id_fk FOREIGN KEY (supplier_id) REFERENCES public.suppliers(id) ON DELETE SET NULL;
+
+
+--
+-- Name: inventory_movements inventory_movements_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inventory_movements
+    ADD CONSTRAINT inventory_movements_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id);
+
+
+--
+-- Name: inventory_movements inventory_movements_ingredient_id_ingredients_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inventory_movements
+    ADD CONSTRAINT inventory_movements_ingredient_id_ingredients_id_fk FOREIGN KEY (ingredient_id) REFERENCES public.ingredients(id);
+
+
+--
+-- Name: inventory_movements inventory_movements_staff_id_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inventory_movements
+    ADD CONSTRAINT inventory_movements_staff_id_staff_users_id_fk FOREIGN KEY (staff_id) REFERENCES public.staff_users(id);
+
+
+--
+-- Name: loyalty_accounts loyalty_accounts_guest_id_guests_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.loyalty_accounts
+    ADD CONSTRAINT loyalty_accounts_guest_id_guests_id_fk FOREIGN KEY (guest_id) REFERENCES public.guests(id) ON DELETE CASCADE;
+
+
+--
+-- Name: loyalty_accounts loyalty_accounts_org_id_organizations_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.loyalty_accounts
+    ADD CONSTRAINT loyalty_accounts_org_id_organizations_id_fk FOREIGN KEY (org_id) REFERENCES public.organizations(id);
+
+
+--
+-- Name: loyalty_transactions loyalty_transactions_order_id_orders_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.loyalty_transactions
+    ADD CONSTRAINT loyalty_transactions_order_id_orders_id_fk FOREIGN KEY (order_id) REFERENCES public.orders(id);
+
+
+--
+-- Name: loyalty_transactions loyalty_transactions_org_id_organizations_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.loyalty_transactions
+    ADD CONSTRAINT loyalty_transactions_org_id_organizations_id_fk FOREIGN KEY (org_id) REFERENCES public.organizations(id);
+
+
+--
+-- Name: manager_approvals manager_approvals_approved_by_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.manager_approvals
+    ADD CONSTRAINT manager_approvals_approved_by_staff_users_id_fk FOREIGN KEY (approved_by) REFERENCES public.staff_users(id);
+
+
+--
+-- Name: manager_approvals manager_approvals_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.manager_approvals
+    ADD CONSTRAINT manager_approvals_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id);
+
+
+--
+-- Name: manager_approvals manager_approvals_order_id_orders_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.manager_approvals
+    ADD CONSTRAINT manager_approvals_order_id_orders_id_fk FOREIGN KEY (order_id) REFERENCES public.orders(id) ON DELETE CASCADE;
+
+
+--
+-- Name: manager_approvals manager_approvals_requested_by_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.manager_approvals
+    ADD CONSTRAINT manager_approvals_requested_by_staff_users_id_fk FOREIGN KEY (requested_by) REFERENCES public.staff_users(id);
+
+
+--
+-- Name: menu_categories menu_categories_org_id_organizations_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.menu_categories
+    ADD CONSTRAINT menu_categories_org_id_organizations_id_fk FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: menu_categories menu_categories_parent_id_menu_categories_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.menu_categories
+    ADD CONSTRAINT menu_categories_parent_id_menu_categories_id_fk FOREIGN KEY (parent_id) REFERENCES public.menu_categories(id) ON DELETE CASCADE;
+
+
+--
+-- Name: menu_item_modifier_groups menu_item_modifier_groups_group_id_modifier_groups_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.menu_item_modifier_groups
+    ADD CONSTRAINT menu_item_modifier_groups_group_id_modifier_groups_id_fk FOREIGN KEY (group_id) REFERENCES public.modifier_groups(id) ON DELETE CASCADE;
+
+
+--
+-- Name: menu_item_modifier_groups menu_item_modifier_groups_menu_item_id_menu_items_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.menu_item_modifier_groups
+    ADD CONSTRAINT menu_item_modifier_groups_menu_item_id_menu_items_id_fk FOREIGN KEY (menu_item_id) REFERENCES public.menu_items(id) ON DELETE CASCADE;
+
+
+--
+-- Name: menu_items menu_items_category_id_menu_categories_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.menu_items
+    ADD CONSTRAINT menu_items_category_id_menu_categories_id_fk FOREIGN KEY (category_id) REFERENCES public.menu_categories(id);
+
+
+--
+-- Name: menu_items menu_items_org_id_organizations_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.menu_items
+    ADD CONSTRAINT menu_items_org_id_organizations_id_fk FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: modifier_groups modifier_groups_org_id_organizations_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.modifier_groups
+    ADD CONSTRAINT modifier_groups_org_id_organizations_id_fk FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: modifiers modifiers_group_id_modifier_groups_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.modifiers
+    ADD CONSTRAINT modifiers_group_id_modifier_groups_id_fk FOREIGN KEY (group_id) REFERENCES public.modifier_groups(id) ON DELETE CASCADE;
+
+
+--
+-- Name: order_events order_events_order_id_orders_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.order_events
+    ADD CONSTRAINT order_events_order_id_orders_id_fk FOREIGN KEY (order_id) REFERENCES public.orders(id) ON DELETE CASCADE;
+
+
+--
+-- Name: order_item_modifiers order_item_modifiers_modifier_id_modifiers_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.order_item_modifiers
+    ADD CONSTRAINT order_item_modifiers_modifier_id_modifiers_id_fk FOREIGN KEY (modifier_id) REFERENCES public.modifiers(id);
+
+
+--
+-- Name: order_item_modifiers order_item_modifiers_order_item_id_order_items_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.order_item_modifiers
+    ADD CONSTRAINT order_item_modifiers_order_item_id_order_items_id_fk FOREIGN KEY (order_item_id) REFERENCES public.order_items(id) ON DELETE CASCADE;
+
+
+--
+-- Name: order_items order_items_menu_item_id_menu_items_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.order_items
+    ADD CONSTRAINT order_items_menu_item_id_menu_items_id_fk FOREIGN KEY (menu_item_id) REFERENCES public.menu_items(id);
+
+
+--
+-- Name: order_items order_items_order_id_orders_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.order_items
+    ADD CONSTRAINT order_items_order_id_orders_id_fk FOREIGN KEY (order_id) REFERENCES public.orders(id) ON DELETE CASCADE;
+
+
+--
+-- Name: orders orders_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.orders
+    ADD CONSTRAINT orders_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id);
+
+
+--
+-- Name: orders orders_guest_id_guests_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.orders
+    ADD CONSTRAINT orders_guest_id_guests_id_fk FOREIGN KEY (guest_id) REFERENCES public.guests(id) ON DELETE SET NULL;
+
+
+--
+-- Name: orders orders_guest_session_id_guest_sessions_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.orders
+    ADD CONSTRAINT orders_guest_session_id_guest_sessions_id_fk FOREIGN KEY (guest_session_id) REFERENCES public.guest_sessions(id) ON DELETE SET NULL;
+
+
+--
+-- Name: orders orders_server_staff_id_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.orders
+    ADD CONSTRAINT orders_server_staff_id_staff_users_id_fk FOREIGN KEY (server_staff_id) REFERENCES public.staff_users(id);
+
+
+--
+-- Name: orders orders_table_id_restaurant_tables_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.orders
+    ADD CONSTRAINT orders_table_id_restaurant_tables_id_fk FOREIGN KEY (table_id) REFERENCES public.restaurant_tables(id);
+
+
+--
+-- Name: org_settings org_settings_org_id_organizations_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.org_settings
+    ADD CONSTRAINT org_settings_org_id_organizations_id_fk FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: payments payments_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payments
+    ADD CONSTRAINT payments_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id);
+
+
+--
+-- Name: payments payments_decided_by_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payments
+    ADD CONSTRAINT payments_decided_by_staff_users_id_fk FOREIGN KEY (decided_by) REFERENCES public.staff_users(id);
+
+
+--
+-- Name: payments payments_order_id_orders_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.payments
+    ADD CONSTRAINT payments_order_id_orders_id_fk FOREIGN KEY (order_id) REFERENCES public.orders(id);
+
+
+--
+-- Name: print_jobs print_jobs_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.print_jobs
+    ADD CONSTRAINT print_jobs_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id) ON DELETE CASCADE;
+
+
+--
+-- Name: print_jobs print_jobs_order_id_orders_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.print_jobs
+    ADD CONSTRAINT print_jobs_order_id_orders_id_fk FOREIGN KEY (order_id) REFERENCES public.orders(id) ON DELETE SET NULL;
+
+
+--
+-- Name: print_jobs print_jobs_requested_by_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.print_jobs
+    ADD CONSTRAINT print_jobs_requested_by_staff_users_id_fk FOREIGN KEY (requested_by) REFERENCES public.staff_users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: purchase_order_items purchase_order_items_ingredient_id_ingredients_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_order_items
+    ADD CONSTRAINT purchase_order_items_ingredient_id_ingredients_id_fk FOREIGN KEY (ingredient_id) REFERENCES public.ingredients(id);
+
+
+--
+-- Name: purchase_order_items purchase_order_items_po_id_purchase_orders_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_order_items
+    ADD CONSTRAINT purchase_order_items_po_id_purchase_orders_id_fk FOREIGN KEY (po_id) REFERENCES public.purchase_orders(id) ON DELETE CASCADE;
+
+
+--
+-- Name: purchase_orders purchase_orders_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_orders
+    ADD CONSTRAINT purchase_orders_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id);
+
+
+--
+-- Name: purchase_orders purchase_orders_supplier_id_suppliers_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_orders
+    ADD CONSTRAINT purchase_orders_supplier_id_suppliers_id_fk FOREIGN KEY (supplier_id) REFERENCES public.suppliers(id);
+
+
+--
+-- Name: recipe_items recipe_items_ingredient_id_ingredients_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recipe_items
+    ADD CONSTRAINT recipe_items_ingredient_id_ingredients_id_fk FOREIGN KEY (ingredient_id) REFERENCES public.ingredients(id);
+
+
+--
+-- Name: recipe_items recipe_items_recipe_id_recipes_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recipe_items
+    ADD CONSTRAINT recipe_items_recipe_id_recipes_id_fk FOREIGN KEY (recipe_id) REFERENCES public.recipes(id) ON DELETE CASCADE;
+
+
+--
+-- Name: recipes recipes_menu_item_id_menu_items_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recipes
+    ADD CONSTRAINT recipes_menu_item_id_menu_items_id_fk FOREIGN KEY (menu_item_id) REFERENCES public.menu_items(id) ON DELETE CASCADE;
+
+
+--
+-- Name: recipes recipes_org_id_organizations_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.recipes
+    ADD CONSTRAINT recipes_org_id_organizations_id_fk FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: refresh_tokens refresh_tokens_staff_id_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.refresh_tokens
+    ADD CONSTRAINT refresh_tokens_staff_id_staff_users_id_fk FOREIGN KEY (staff_id) REFERENCES public.staff_users(id) ON DELETE CASCADE;
+
+
+--
+-- Name: reservations reservations_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reservations
+    ADD CONSTRAINT reservations_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id);
+
+
+--
+-- Name: reservations reservations_guest_id_guests_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reservations
+    ADD CONSTRAINT reservations_guest_id_guests_id_fk FOREIGN KEY (guest_id) REFERENCES public.guests(id) ON DELETE SET NULL;
+
+
+--
+-- Name: reservations reservations_table_id_restaurant_tables_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reservations
+    ADD CONSTRAINT reservations_table_id_restaurant_tables_id_fk FOREIGN KEY (table_id) REFERENCES public.restaurant_tables(id);
+
+
+--
+-- Name: restaurant_tables restaurant_tables_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.restaurant_tables
+    ADD CONSTRAINT restaurant_tables_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id) ON DELETE CASCADE;
+
+
+--
+-- Name: restaurant_tables restaurant_tables_zone_id_floor_zones_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.restaurant_tables
+    ADD CONSTRAINT restaurant_tables_zone_id_floor_zones_id_fk FOREIGN KEY (zone_id) REFERENCES public.floor_zones(id) ON DELETE SET NULL;
+
+
+--
+-- Name: reviews reviews_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reviews
+    ADD CONSTRAINT reviews_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id) ON DELETE CASCADE;
+
+
+--
+-- Name: reviews reviews_guest_id_guests_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reviews
+    ADD CONSTRAINT reviews_guest_id_guests_id_fk FOREIGN KEY (guest_id) REFERENCES public.guests(id) ON DELETE SET NULL;
+
+
+--
+-- Name: reviews reviews_order_id_orders_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.reviews
+    ADD CONSTRAINT reviews_order_id_orders_id_fk FOREIGN KEY (order_id) REFERENCES public.orders(id) ON DELETE SET NULL;
+
+
+--
+-- Name: role_permissions role_permissions_permission_id_permissions_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.role_permissions
+    ADD CONSTRAINT role_permissions_permission_id_permissions_id_fk FOREIGN KEY (permission_id) REFERENCES public.permissions(id) ON DELETE CASCADE;
+
+
+--
+-- Name: role_permissions role_permissions_role_id_roles_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.role_permissions
+    ADD CONSTRAINT role_permissions_role_id_roles_id_fk FOREIGN KEY (role_id) REFERENCES public.roles(id) ON DELETE CASCADE;
+
+
+--
+-- Name: roles roles_org_id_organizations_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.roles
+    ADD CONSTRAINT roles_org_id_organizations_id_fk FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: schedules schedules_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.schedules
+    ADD CONSTRAINT schedules_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id) ON DELETE CASCADE;
+
+
+--
+-- Name: schedules schedules_role_id_roles_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.schedules
+    ADD CONSTRAINT schedules_role_id_roles_id_fk FOREIGN KEY (role_id) REFERENCES public.roles(id);
+
+
+--
+-- Name: schedules schedules_staff_id_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.schedules
+    ADD CONSTRAINT schedules_staff_id_staff_users_id_fk FOREIGN KEY (staff_id) REFERENCES public.staff_users(id);
+
+
+--
+-- Name: shifts shifts_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shifts
+    ADD CONSTRAINT shifts_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id);
+
+
+--
+-- Name: shifts shifts_staff_id_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.shifts
+    ADD CONSTRAINT shifts_staff_id_staff_users_id_fk FOREIGN KEY (staff_id) REFERENCES public.staff_users(id);
+
+
+--
+-- Name: staff_branch_roles staff_branch_roles_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.staff_branch_roles
+    ADD CONSTRAINT staff_branch_roles_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id) ON DELETE CASCADE;
+
+
+--
+-- Name: staff_branch_roles staff_branch_roles_role_id_roles_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.staff_branch_roles
+    ADD CONSTRAINT staff_branch_roles_role_id_roles_id_fk FOREIGN KEY (role_id) REFERENCES public.roles(id) ON DELETE CASCADE;
+
+
+--
+-- Name: staff_branch_roles staff_branch_roles_staff_id_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.staff_branch_roles
+    ADD CONSTRAINT staff_branch_roles_staff_id_staff_users_id_fk FOREIGN KEY (staff_id) REFERENCES public.staff_users(id) ON DELETE CASCADE;
+
+
+--
+-- Name: staff_users staff_users_org_id_organizations_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.staff_users
+    ADD CONSTRAINT staff_users_org_id_organizations_id_fk FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: suppliers suppliers_org_id_organizations_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.suppliers
+    ADD CONSTRAINT suppliers_org_id_organizations_id_fk FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: time_entries time_entries_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.time_entries
+    ADD CONSTRAINT time_entries_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id);
+
+
+--
+-- Name: time_entries time_entries_staff_id_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.time_entries
+    ADD CONSTRAINT time_entries_staff_id_staff_users_id_fk FOREIGN KEY (staff_id) REFERENCES public.staff_users(id);
+
+
+--
+-- Name: tip_pool_entries tip_pool_entries_shift_id_shifts_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tip_pool_entries
+    ADD CONSTRAINT tip_pool_entries_shift_id_shifts_id_fk FOREIGN KEY (shift_id) REFERENCES public.shifts(id) ON DELETE CASCADE;
+
+
+--
+-- Name: tip_pool_entries tip_pool_entries_staff_id_staff_users_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.tip_pool_entries
+    ADD CONSTRAINT tip_pool_entries_staff_id_staff_users_id_fk FOREIGN KEY (staff_id) REFERENCES public.staff_users(id);
+
+
+--
+-- Name: voice_sessions voice_sessions_branch_id_branches_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.voice_sessions
+    ADD CONSTRAINT voice_sessions_branch_id_branches_id_fk FOREIGN KEY (branch_id) REFERENCES public.branches(id);
+
+
+--
+-- Name: voice_sessions voice_sessions_guest_session_id_guest_sessions_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.voice_sessions
+    ADD CONSTRAINT voice_sessions_guest_session_id_guest_sessions_id_fk FOREIGN KEY (guest_session_id) REFERENCES public.guest_sessions(id) ON DELETE SET NULL;
+
+
+--
+-- Name: voice_sessions voice_sessions_table_id_restaurant_tables_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.voice_sessions
+    ADD CONSTRAINT voice_sessions_table_id_restaurant_tables_id_fk FOREIGN KEY (table_id) REFERENCES public.restaurant_tables(id);
+
+
+--
+-- Name: voice_turns voice_turns_session_id_voice_sessions_id_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.voice_turns
+    ADD CONSTRAINT voice_turns_session_id_voice_sessions_id_fk FOREIGN KEY (session_id) REFERENCES public.voice_sessions(id) ON DELETE CASCADE;
+
+
+--
+-- Name: audit_logs; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.audit_logs ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: audit_logs audit_logs_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY audit_logs_tenant_scope ON public.audit_logs USING ((org_id = public.rms_current_org_id())) WITH CHECK ((org_id = public.rms_current_org_id()));
+
+
+--
+-- Name: bill_splits; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.bill_splits ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: bill_splits bill_splits_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY bill_splits_tenant_scope ON public.bill_splits USING ((EXISTS ( SELECT 1
+   FROM public.orders o
+  WHERE (o.id = bill_splits.order_id)))) WITH CHECK ((EXISTS ( SELECT 1
+   FROM public.orders o
+  WHERE (o.id = bill_splits.order_id))));
+
+
+--
+-- Name: branch_inventory; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.branch_inventory ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: branch_inventory branch_inventory_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY branch_inventory_tenant_scope ON public.branch_inventory USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: branch_menu_overrides; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.branch_menu_overrides ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: branch_menu_overrides branch_menu_overrides_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY branch_menu_overrides_tenant_scope ON public.branch_menu_overrides USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: branch_payment_methods; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.branch_payment_methods ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: branch_payment_methods branch_payment_methods_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY branch_payment_methods_tenant_scope ON public.branch_payment_methods USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: branches; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.branches ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: branches branches_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY branches_tenant_scope ON public.branches USING ((org_id = public.rms_current_org_id())) WITH CHECK ((org_id = public.rms_current_org_id()));
+
+
+--
+-- Name: cart_drafts; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.cart_drafts ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: cart_drafts cart_drafts_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY cart_drafts_tenant_scope ON public.cart_drafts USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: cart_item_modifiers; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.cart_item_modifiers ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: cart_item_modifiers cart_item_modifiers_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY cart_item_modifiers_tenant_scope ON public.cart_item_modifiers USING ((EXISTS ( SELECT 1
+   FROM public.cart_items ci
+  WHERE (ci.id = cart_item_modifiers.cart_item_id)))) WITH CHECK ((EXISTS ( SELECT 1
+   FROM public.cart_items ci
+  WHERE (ci.id = cart_item_modifiers.cart_item_id))));
+
+
+--
+-- Name: cart_items; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.cart_items ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: cart_items cart_items_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY cart_items_tenant_scope ON public.cart_items USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: floor_zones; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.floor_zones ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: floor_zones floor_zones_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY floor_zones_tenant_scope ON public.floor_zones USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: guest_sessions; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.guest_sessions ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: guest_sessions guest_sessions_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY guest_sessions_tenant_scope ON public.guest_sessions USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: guests; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.guests ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: guests guests_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY guests_tenant_scope ON public.guests USING ((org_id = public.rms_current_org_id())) WITH CHECK ((org_id = public.rms_current_org_id()));
+
+
+--
+-- Name: human_help_requests; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.human_help_requests ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: human_help_requests human_help_requests_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY human_help_requests_tenant_scope ON public.human_help_requests USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: ingredients; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.ingredients ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: ingredients ingredients_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY ingredients_tenant_scope ON public.ingredients USING ((org_id = public.rms_current_org_id())) WITH CHECK ((org_id = public.rms_current_org_id()));
+
+
+--
+-- Name: inventory_movements; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.inventory_movements ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: inventory_movements inventory_movements_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY inventory_movements_tenant_scope ON public.inventory_movements USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: loyalty_accounts; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.loyalty_accounts ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: loyalty_accounts loyalty_accounts_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY loyalty_accounts_tenant_scope ON public.loyalty_accounts USING ((org_id = public.rms_current_org_id())) WITH CHECK ((org_id = public.rms_current_org_id()));
+
+
+--
+-- Name: loyalty_transactions; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.loyalty_transactions ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: loyalty_transactions loyalty_transactions_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY loyalty_transactions_tenant_scope ON public.loyalty_transactions USING ((org_id = public.rms_current_org_id())) WITH CHECK ((org_id = public.rms_current_org_id()));
+
+
+--
+-- Name: manager_approvals; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.manager_approvals ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: manager_approvals manager_approvals_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY manager_approvals_tenant_scope ON public.manager_approvals USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: menu_categories; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.menu_categories ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: menu_categories menu_categories_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY menu_categories_tenant_scope ON public.menu_categories USING ((org_id = public.rms_current_org_id())) WITH CHECK ((org_id = public.rms_current_org_id()));
+
+
+--
+-- Name: menu_item_modifier_groups; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.menu_item_modifier_groups ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: menu_item_modifier_groups menu_item_modifier_groups_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY menu_item_modifier_groups_tenant_scope ON public.menu_item_modifier_groups USING ((EXISTS ( SELECT 1
+   FROM public.menu_items mi
+  WHERE (mi.id = menu_item_modifier_groups.menu_item_id)))) WITH CHECK ((EXISTS ( SELECT 1
+   FROM public.menu_items mi
+  WHERE (mi.id = menu_item_modifier_groups.menu_item_id))));
+
+
+--
+-- Name: menu_items; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.menu_items ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: menu_items menu_items_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY menu_items_tenant_scope ON public.menu_items USING ((org_id = public.rms_current_org_id())) WITH CHECK ((org_id = public.rms_current_org_id()));
+
+
+--
+-- Name: modifier_groups; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.modifier_groups ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: modifier_groups modifier_groups_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY modifier_groups_tenant_scope ON public.modifier_groups USING ((org_id = public.rms_current_org_id())) WITH CHECK ((org_id = public.rms_current_org_id()));
+
+
+--
+-- Name: modifiers; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.modifiers ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: modifiers modifiers_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY modifiers_tenant_scope ON public.modifiers USING ((EXISTS ( SELECT 1
+   FROM public.modifier_groups g
+  WHERE (g.id = modifiers.group_id)))) WITH CHECK ((EXISTS ( SELECT 1
+   FROM public.modifier_groups g
+  WHERE (g.id = modifiers.group_id))));
+
+
+--
+-- Name: order_events; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.order_events ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: order_events order_events_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY order_events_tenant_scope ON public.order_events USING ((EXISTS ( SELECT 1
+   FROM public.orders o
+  WHERE (o.id = order_events.order_id)))) WITH CHECK ((EXISTS ( SELECT 1
+   FROM public.orders o
+  WHERE (o.id = order_events.order_id))));
+
+
+--
+-- Name: order_item_modifiers; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.order_item_modifiers ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: order_item_modifiers order_item_modifiers_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY order_item_modifiers_tenant_scope ON public.order_item_modifiers USING ((EXISTS ( SELECT 1
+   FROM public.order_items oi
+  WHERE (oi.id = order_item_modifiers.order_item_id)))) WITH CHECK ((EXISTS ( SELECT 1
+   FROM public.order_items oi
+  WHERE (oi.id = order_item_modifiers.order_item_id))));
+
+
+--
+-- Name: order_items; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.order_items ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: order_items order_items_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY order_items_tenant_scope ON public.order_items USING ((EXISTS ( SELECT 1
+   FROM public.orders o
+  WHERE (o.id = order_items.order_id)))) WITH CHECK ((EXISTS ( SELECT 1
+   FROM public.orders o
+  WHERE (o.id = order_items.order_id))));
+
+
+--
+-- Name: orders; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: orders orders_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY orders_tenant_scope ON public.orders USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: org_settings; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.org_settings ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: org_settings org_settings_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY org_settings_tenant_scope ON public.org_settings USING ((org_id = public.rms_current_org_id())) WITH CHECK ((org_id = public.rms_current_org_id()));
+
+
+--
+-- Name: organizations; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.organizations ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: organizations organizations_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY organizations_tenant_scope ON public.organizations USING ((id = public.rms_current_org_id())) WITH CHECK ((id = public.rms_current_org_id()));
+
+
+--
+-- Name: payments; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.payments ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: payments payments_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY payments_tenant_scope ON public.payments USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: print_jobs; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.print_jobs ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: print_jobs print_jobs_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY print_jobs_tenant_scope ON public.print_jobs USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: purchase_order_items; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.purchase_order_items ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: purchase_order_items purchase_order_items_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY purchase_order_items_tenant_scope ON public.purchase_order_items USING ((EXISTS ( SELECT 1
+   FROM public.purchase_orders po
+  WHERE (po.id = purchase_order_items.po_id)))) WITH CHECK ((EXISTS ( SELECT 1
+   FROM public.purchase_orders po
+  WHERE (po.id = purchase_order_items.po_id))));
+
+
+--
+-- Name: purchase_orders; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.purchase_orders ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: purchase_orders purchase_orders_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY purchase_orders_tenant_scope ON public.purchase_orders USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: recipe_items; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.recipe_items ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: recipe_items recipe_items_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY recipe_items_tenant_scope ON public.recipe_items USING ((EXISTS ( SELECT 1
+   FROM public.recipes r
+  WHERE (r.id = recipe_items.recipe_id)))) WITH CHECK ((EXISTS ( SELECT 1
+   FROM public.recipes r
+  WHERE (r.id = recipe_items.recipe_id))));
+
+
+--
+-- Name: recipes; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.recipes ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: recipes recipes_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY recipes_tenant_scope ON public.recipes USING ((org_id = public.rms_current_org_id())) WITH CHECK ((org_id = public.rms_current_org_id()));
+
+
+--
+-- Name: refresh_tokens; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.refresh_tokens ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: refresh_tokens refresh_tokens_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY refresh_tokens_tenant_scope ON public.refresh_tokens USING ((EXISTS ( SELECT 1
+   FROM public.staff_users s
+  WHERE (s.id = refresh_tokens.staff_id)))) WITH CHECK ((EXISTS ( SELECT 1
+   FROM public.staff_users s
+  WHERE (s.id = refresh_tokens.staff_id))));
+
+
+--
+-- Name: reservations; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.reservations ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: reservations reservations_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY reservations_tenant_scope ON public.reservations USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: restaurant_tables; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.restaurant_tables ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: restaurant_tables restaurant_tables_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY restaurant_tables_tenant_scope ON public.restaurant_tables USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: reviews; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.reviews ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: reviews reviews_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY reviews_tenant_scope ON public.reviews USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: role_permissions; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.role_permissions ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: role_permissions role_permissions_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY role_permissions_tenant_scope ON public.role_permissions USING ((EXISTS ( SELECT 1
+   FROM public.roles r
+  WHERE (r.id = role_permissions.role_id)))) WITH CHECK ((EXISTS ( SELECT 1
+   FROM public.roles r
+  WHERE (r.id = role_permissions.role_id))));
+
+
+--
+-- Name: roles; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.roles ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: roles roles_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY roles_tenant_scope ON public.roles USING ((org_id = public.rms_current_org_id())) WITH CHECK ((org_id = public.rms_current_org_id()));
+
+
+--
+-- Name: schedules; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.schedules ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: schedules schedules_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY schedules_tenant_scope ON public.schedules USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: shifts; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.shifts ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: shifts shifts_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY shifts_tenant_scope ON public.shifts USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: staff_branch_roles; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.staff_branch_roles ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: staff_branch_roles staff_branch_roles_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY staff_branch_roles_tenant_scope ON public.staff_branch_roles USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: staff_users; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.staff_users ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: staff_users staff_users_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY staff_users_tenant_scope ON public.staff_users USING ((org_id = public.rms_current_org_id())) WITH CHECK ((org_id = public.rms_current_org_id()));
+
+
+--
+-- Name: suppliers; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.suppliers ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: suppliers suppliers_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY suppliers_tenant_scope ON public.suppliers USING ((org_id = public.rms_current_org_id())) WITH CHECK ((org_id = public.rms_current_org_id()));
+
+
+--
+-- Name: time_entries; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.time_entries ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: time_entries time_entries_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY time_entries_tenant_scope ON public.time_entries USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: tip_pool_entries; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.tip_pool_entries ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: tip_pool_entries tip_pool_entries_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY tip_pool_entries_tenant_scope ON public.tip_pool_entries USING ((EXISTS ( SELECT 1
+   FROM public.shifts s
+  WHERE (s.id = tip_pool_entries.shift_id)))) WITH CHECK ((EXISTS ( SELECT 1
+   FROM public.shifts s
+  WHERE (s.id = tip_pool_entries.shift_id))));
+
+
+--
+-- Name: voice_sessions; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.voice_sessions ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: voice_sessions voice_sessions_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY voice_sessions_tenant_scope ON public.voice_sessions USING ((branch_id = ANY (public.rms_current_branch_ids()))) WITH CHECK ((branch_id = ANY (public.rms_current_branch_ids())));
+
+
+--
+-- Name: voice_turns; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.voice_turns ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: voice_turns voice_turns_tenant_scope; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY voice_turns_tenant_scope ON public.voice_turns USING ((EXISTS ( SELECT 1
+   FROM public.voice_sessions vs
+  WHERE (vs.id = voice_turns.session_id)))) WITH CHECK ((EXISTS ( SELECT 1
+   FROM public.voice_sessions vs
+  WHERE (vs.id = voice_turns.session_id))));
+
+
+--
+-- PostgreSQL database dump complete
+--
+
 
