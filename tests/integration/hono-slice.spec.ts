@@ -190,6 +190,25 @@ describe.skipIf(!enabled)('Hono guest read slice', () => {
     expect(added.status).toBe(201);
     expect(Array.isArray(added.body.items)).toBe(true);
 
+    const order = await api<{ order: { id: string; order_no: string } }>('/g/orders', {
+      method: 'POST',
+      token: guest.body.session_token,
+      body: { items: [{ menu_item_id: itemId, qty: 1 }] },
+    });
+    expect(order.status).toBe(201);
+    expect(order.body.order.order_no).toMatch(/.+-\d{4}$/);
+
+    const orderDetail = await api<{ order: { id: string } }>(`/g/orders/${order.body.order.id}`, {
+      token: guest.body.session_token,
+    });
+    expect(orderDetail.status).toBe(200);
+
+    const payOptions = await api<{ methods: unknown[]; amount_due: string }>(
+      `/g/orders/${order.body.order.id}/pay/options`,
+      { token: guest.body.session_token },
+    );
+    expect(payOptions.status).toBe(200);
+
     const voice = await api<{ session_id: string; branch_id: string }>('/i/voice/sessions', {
       method: 'POST',
       token: serviceToken,

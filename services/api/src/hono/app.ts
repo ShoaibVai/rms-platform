@@ -51,6 +51,69 @@ const humanHelpSchema = z.object({
   guest_session_id: z.string().uuid(),
   reason: z.string().max(500).optional(),
 });
+const createOrderSchema = z.object({
+  items: z.array(orderLineSchema).min(1),
+  allergy_flags: z.array(z.string()).optional(),
+});
+const staffCreateOrderSchema = createOrderSchema.extend({
+  table_id: z.string().uuid(),
+  channel: z.literal('waiter'),
+});
+const voidLineSchema = z.object({ reason: z.string().min(1).max(500) });
+const approvalDecisionSchema = z.object({
+  decision: z.enum(['approve', 'reject']),
+  note: z.string().max(500).optional(),
+});
+const guestHumanHelpSchema = z.object({ reason: z.string().max(500).optional() });
+const paymentInitSchema = z.object({
+  method: z.enum(['card', 'upi_qr', 'wallet']),
+  split: z.boolean().optional(),
+  tip_amount: z.string().regex(moneyPattern).optional(),
+});
+const paymentSplitSchema = z.object({
+  parts: z
+    .array(
+      z.object({
+        label: z.string().max(80),
+        amount: z.string().regex(moneyPattern),
+        item_line_ids: z.array(z.string().uuid()).optional(),
+      }),
+    )
+    .min(2),
+});
+const cashClaimSchema = z.object({ note: z.string().max(500).optional() });
+const qrClaimSchema = z.object({
+  method_id: z.string().uuid(),
+  amount: z.string().regex(moneyPattern).optional(),
+  tip_amount: z.string().regex(moneyPattern).optional(),
+  customer_reference: z.string().max(120).optional(),
+});
+const tipSchema = z.object({
+  payment_id: z.string().uuid(),
+  amount: z.string().regex(moneyPattern),
+});
+const cashCollectedSchema = z.object({ amount: z.string().regex(moneyPattern) });
+const qrDecisionSchema = z.object({
+  decision: z.enum(['confirm', 'reject']),
+  amount: z.string().regex(moneyPattern).optional(),
+  note: z.string().max(500).optional(),
+});
+const paymentMethodSchema = z.object({
+  id: z.string().uuid().optional(),
+  label: z.string().max(80),
+  account_name: z.string().max(120).nullable().optional(),
+  account_number: z.string().max(64).nullable().optional(),
+  note: z.string().max(300).nullable().optional(),
+  qr_image: z
+    .string()
+    .max(96_000)
+    .regex(/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/),
+  is_active: z.boolean().optional(),
+  sort: z.number().int().min(0).max(99).optional(),
+});
+const putPaymentMethodsSchema = z.object({
+  methods: z.array(paymentMethodSchema).max(10),
+});
 
 function guestActor() {
   const actor = currentRequestContext()?.actor;
@@ -149,6 +212,154 @@ export function createHonoApp(container: HonoContainer) {
       const actor = guestActor();
       return c.json(await container.menu.getSuggestions(actor.orgId, actor.branchId), 200);
     })
+    .post('/g/orders', async (c) => {
+      const actor = guestActor();
+      const body = await jsonBody(c, createOrderSchema);
+      return c.json(
+        await container.ordering.createGuestOrder({
+          orgId: actor.orgId,
+          branchId: actor.branchId,
+          guestSessionId: actor.guestSessionId,
+          tableId: actor.tableId,
+          dto: { items: body.items, allergy_flags: body.allergy_flags },
+        }),
+        201,
+      );
+    })
+    .get('/g/orders/:id', async (c) => {
+      const actor = guestActor();
+      return c.json(
+        await container.ordering.getGuestOrder(
+          uuidParam(c, 'id'),
+          actor.guestSessionId,
+          actor.orgId,
+          actor.branchId,
+        ),
+        200,
+      );
+    })
+    .post('/g/orders/:id/items', async (c) => {
+      const actor = guestActor();
+      const body = await jsonBody(c, createOrderSchema);
+      return c.json(
+        await container.ordering.addGuestItems({
+          orgId: actor.orgId,
+          branchId: actor.branchId,
+          guestSessionId: actor.guestSessionId,
+          orderId: uuidParam(c, 'id'),
+          dto: { items: body.items, allergy_flags: body.allergy_flags },
+        }),
+        201,
+      );
+    })
+    .delete('/g/orders/:id/items/:lineId', async (c) => {
+      const actor = guestActor();
+      return c.json(
+        await container.ordering.removeGuestLine({
+          orgId: actor.orgId,
+          branchId: actor.branchId,
+          guestSessionId: actor.guestSessionId,
+          orderId: uuidParam(c, 'id'),
+          lineId: uuidParam(c, 'lineId'),
+        }),
+        200,
+      );
+    })
+    .post('/g/human-help', async (c) => {
+      const actor = guestActor();
+      if (!actor.tableId) throw forbidden('Human help requires a table session');
+      const body = await jsonBody(c, guestHumanHelpSchema);
+      return c.json(
+        await container.ordering.requestHumanHelp({
+          orgId: actor.orgId,
+          branchId: actor.branchId,
+          tableId: actor.tableId,
+          guestSessionId: actor.guestSessionId,
+          reason: body.reason ?? null,
+        }),
+        201,
+      );
+    })
+    .post('/g/orders/:id/pay/init', async (c) => {
+      const actor = guestActor();
+      const body = await jsonBody(c, paymentInitSchema);
+      return c.json(
+        await container.payments.initPayment(
+          { orgId: actor.orgId, branchId: actor.branchId, guestSessionId: actor.guestSessionId },
+          uuidParam(c, 'id'),
+          body,
+        ),
+        201,
+      );
+    })
+    .post('/g/orders/:id/pay/split', async (c) => {
+      const actor = guestActor();
+      const body = await jsonBody(c, paymentSplitSchema);
+      return c.json(
+        await container.payments.split(
+          { orgId: actor.orgId, branchId: actor.branchId, guestSessionId: actor.guestSessionId },
+          uuidParam(c, 'id'),
+          body,
+        ),
+        201,
+      );
+    })
+    .post('/g/orders/:id/pay/cash-claim', async (c) => {
+      const actor = guestActor();
+      const body = await jsonBody(c, cashClaimSchema);
+      return c.json(
+        await container.payments.claimCash(
+          { orgId: actor.orgId, branchId: actor.branchId, guestSessionId: actor.guestSessionId },
+          uuidParam(c, 'id'),
+          body,
+        ),
+        201,
+      );
+    })
+    .get('/g/orders/:id/pay/options', async (c) => {
+      const actor = guestActor();
+      return c.json(
+        await container.payments.qrOptions(
+          { orgId: actor.orgId, branchId: actor.branchId, guestSessionId: actor.guestSessionId },
+          uuidParam(c, 'id'),
+        ),
+        200,
+      );
+    })
+    .post('/g/orders/:id/pay/qr-claim', async (c) => {
+      const actor = guestActor();
+      const body = await jsonBody(c, qrClaimSchema);
+      return c.json(
+        await container.payments.claimQr(
+          { orgId: actor.orgId, branchId: actor.branchId, guestSessionId: actor.guestSessionId },
+          uuidParam(c, 'id'),
+          body,
+        ),
+        201,
+      );
+    })
+    .post('/g/orders/:id/tip', async (c) => {
+      const actor = guestActor();
+      const body = await jsonBody(c, tipSchema);
+      return c.json(
+        await container.payments.addTip(
+          { orgId: actor.orgId, branchId: actor.branchId, guestSessionId: actor.guestSessionId },
+          uuidParam(c, 'id'),
+          body,
+        ),
+        200,
+      );
+    })
+    .get('/g/orders/:id/receipt', async (c) => {
+      const actor = guestActor();
+      return c.json(
+        await container.payments.receipt(
+          { orgId: actor.orgId, branchId: actor.branchId, guestSessionId: actor.guestSessionId },
+          uuidParam(c, 'id'),
+        ),
+        200,
+      );
+    })
     .post('/s/auth/login', async (c) => {
       const body = await jsonBody(c, loginSchema);
       const ip = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown';
@@ -183,6 +394,163 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
+    .post('/s/orders', requirePermission(container, 'orders.create'), async (c) => {
+      const actor = staffActor();
+      const body = await jsonBody(c, staffCreateOrderSchema);
+      return c.json(
+        await container.ordering.createStaffOrder({
+          orgId: actor.orgId,
+          branchIds: actor.branchIds,
+          staffId: actor.staffId,
+          roleKeys: actor.roleKeys,
+          dto: {
+            table_id: body.table_id,
+            channel: body.channel,
+            items: body.items,
+            allergy_flags: body.allergy_flags,
+          },
+        }),
+        201,
+      );
+    })
+    .post('/s/orders/:id/fire', requirePermission(container, 'orders.fire'), async (c) => {
+      const actor = staffActor();
+      return c.json(
+        await container.ordering.fireOrder({
+          orgId: actor.orgId,
+          branchIds: actor.branchIds,
+          staffId: actor.staffId,
+          orderId: uuidParam(c, 'id'),
+        }),
+        200,
+      );
+    })
+    .post(
+      '/s/orders/:id/lines/:lineId/void',
+      requirePermission(container, 'orders.create'),
+      async (c) => {
+        const actor = staffActor();
+        const body = await jsonBody(c, voidLineSchema);
+        const permissions = currentRequestContext()?.permissions ?? new Set<string>();
+        return c.json(
+          await container.ordering.voidLine({
+            orgId: actor.orgId,
+            branchIds: actor.branchIds,
+            staffId: actor.staffId,
+            roleKeys: actor.roleKeys,
+            permissions: permissions as Set<string>,
+            orderId: uuidParam(c, 'id'),
+            lineId: uuidParam(c, 'lineId'),
+            reason: body.reason,
+            action: 'void',
+          }),
+          200,
+        );
+      },
+    )
+    .post(
+      '/s/orders/:id/lines/:lineId/comp',
+      requirePermission(container, 'orders.create'),
+      async (c) => {
+        const actor = staffActor();
+        const body = await jsonBody(c, voidLineSchema);
+        const permissions = currentRequestContext()?.permissions ?? new Set<string>();
+        return c.json(
+          await container.ordering.voidLine({
+            orgId: actor.orgId,
+            branchIds: actor.branchIds,
+            staffId: actor.staffId,
+            roleKeys: actor.roleKeys,
+            permissions: permissions as Set<string>,
+            orderId: uuidParam(c, 'id'),
+            lineId: uuidParam(c, 'lineId'),
+            reason: body.reason,
+            action: 'comp',
+          }),
+          200,
+        );
+      },
+    )
+    .get('/s/approvals', requirePermission(container, 'approvals.decide'), async (c) => {
+      const actor = staffActor();
+      return c.json(
+        await container.ordering.listApprovals({
+          orgId: actor.orgId,
+          branchIds: actor.branchIds,
+        }),
+        200,
+      );
+    })
+    .post(
+      '/s/approvals/:id/decide',
+      requirePermission(container, 'approvals.decide'),
+      async (c) => {
+        const actor = staffActor();
+        const body = await jsonBody(c, approvalDecisionSchema);
+        return c.json(
+          await container.ordering.decideApproval({
+            orgId: actor.orgId,
+            branchIds: actor.branchIds,
+            staffId: actor.staffId,
+            roleKeys: actor.roleKeys,
+            approvalId: uuidParam(c, 'id'),
+            decision: body.decision,
+            note: body.note,
+          }),
+          200,
+        );
+      },
+    )
+    .post(
+      '/s/orders/:id/cash-collected',
+      requirePermission(container, 'orders.fire'),
+      async (c) => {
+        const actor = staffActor();
+        const body = await jsonBody(c, cashCollectedSchema);
+        return c.json(
+          await container.payments.cashCollected({
+            orgId: actor.orgId,
+            branchIds: actor.branchIds,
+            staffId: actor.staffId,
+            roleKey: actor.roleKeys[0] ?? null,
+            orderId: uuidParam(c, 'id'),
+            amount: body.amount,
+          }),
+          200,
+        );
+      },
+    )
+    .get('/s/payments/pending', requirePermission(container, 'orders.fire'), async (c) => {
+      const actor = staffActor();
+      return c.json(
+        await container.payments.listPendingQr({
+          orgId: actor.orgId,
+          branchIds: actor.branchIds,
+        }),
+        200,
+      );
+    })
+    .post(
+      '/s/payments/:paymentId/decide',
+      requirePermission(container, 'orders.fire'),
+      async (c) => {
+        const actor = staffActor();
+        const body = await jsonBody(c, qrDecisionSchema);
+        return c.json(
+          await container.payments.decideQr({
+            orgId: actor.orgId,
+            branchIds: actor.branchIds,
+            staffId: actor.staffId,
+            roleKey: actor.roleKeys[0] ?? null,
+            paymentId: uuidParam(c, 'paymentId'),
+            decision: body.decision,
+            ...(body.amount ? { amount: body.amount } : {}),
+            ...(body.note ? { note: body.note } : {}),
+          }),
+          200,
+        );
+      },
+    )
     .get('/s/kds/tickets', requirePermission(container, 'kds.bump'), async (c) => {
       const actor = staffActor();
       return c.json(
@@ -289,6 +657,36 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
+    .use('/a/*', staffAuth(container))
+    .get(
+      '/a/branches/:id/payment-methods',
+      requirePermission(container, 'menu.overrides'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId)) throw forbidden('Branch scope');
+        return c.json(await container.payments.listPaymentMethods(actor.orgId, branchId), 200);
+      },
+    )
+    .put(
+      '/a/branches/:id/payment-methods',
+      requirePermission(container, 'menu.overrides'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId)) throw forbidden('Branch scope');
+        const body = await jsonBody(c, putPaymentMethodsSchema);
+        return c.json(
+          await container.payments.putPaymentMethods({
+            orgId: actor.orgId,
+            branchId,
+            staffId: actor.staffId,
+            methods: body.methods,
+          }),
+          200,
+        );
+      },
+    )
     .use('/i/*', serviceAuth(container))
     .get('/i/cart', async (c) => {
       return c.json(await container.internalCart.getCart(uuidQuery(c, 'guest_session_id')), 200);

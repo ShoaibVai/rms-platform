@@ -16,6 +16,8 @@ import { KdsService } from '../kds/kds.service.js';
 import { FloorService } from '../floor/floor.service.js';
 import { InternalCartService } from '../internal/internal-cart.service.js';
 import { VoiceService } from '../voice/voice.service.js';
+import { OrderingService } from '../ordering/ordering.service.js';
+import { PaymentsService } from '../payments/payments.service.js';
 import { AppModule } from '../app.module.js';
 
 export interface HonoContainer {
@@ -35,6 +37,8 @@ export interface HonoContainer {
   floor: FloorService;
   internalCart: InternalCartService;
   voice: VoiceService;
+  ordering: OrderingService;
+  payments: PaymentsService;
   close: () => Promise<void>;
 }
 
@@ -70,6 +74,8 @@ export async function createHonoContainer(): Promise<HonoContainer> {
     floor: app.get(FloorService),
     internalCart: app.get(InternalCartService),
     voice: app.get(VoiceService),
+    ordering: app.get(OrderingService),
+    payments: app.get(PaymentsService),
     close: async () => {
       await app.close();
     },
