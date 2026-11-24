@@ -1,4 +1,5 @@
-import type { PrismaClient } from '@rms/db';
+import { sql } from '@rms/db/drizzle';
+import type { DatabaseClient } from '@rms/db/drizzle';
 import type { Redis } from 'ioredis';
 import type { Logger } from 'pino';
 import { pruneDlq } from '../core/dlq.js';
@@ -23,7 +24,7 @@ export class RetentionJob {
   private running = false;
 
   constructor(
-    private readonly prisma: PrismaClient,
+    private readonly db: DatabaseClient,
     private readonly redis: Redis,
     private readonly metrics: Metrics,
     private readonly logger: Logger,
@@ -46,17 +47,17 @@ export class RetentionJob {
   async runOnce(): Promise<void> {
     if (!this.running) return;
     try {
-      const outbox = await this.prisma.$queryRaw<Array<{ pruned: bigint }>>`
-        SELECT rms_prune_outbox(${this.options.outboxDays}) AS pruned
-      `;
-      const voice = await this.prisma.$queryRaw<Array<{ pruned: bigint }>>`
-        SELECT rms_prune_voice_turns(${this.options.voiceDays}) AS pruned
-      `;
+      const outbox = await this.db.execute<{ pruned: string }>(
+        sql`SELECT rms_prune_outbox(${this.options.outboxDays})::text AS pruned`,
+      );
+      const voice = await this.db.execute<{ pruned: string }>(
+        sql`SELECT rms_prune_voice_turns(${this.options.voiceDays})::text AS pruned`,
+      );
       const dlq = await pruneDlq(this.redis, this.logger, this.options.dlqDays);
       const notifyPending = await this.redis.llen(this.options.notificationListKey);
 
-      const outboxPruned = Number(outbox[0]?.pruned ?? 0);
-      const voicePruned = Number(voice[0]?.pruned ?? 0);
+      const outboxPruned = Number(outbox.rows[0]?.pruned ?? 0);
+      const voicePruned = Number(voice.rows[0]?.pruned ?? 0);
       this.metrics.inc('rms_retention_pruned_total', { table: 'outbox_events' }, outboxPruned);
       this.metrics.inc('rms_retention_pruned_total', { table: 'voice_turns' }, voicePruned);
       this.metrics.inc('rms_retention_pruned_total', { table: 'dlq' }, dlq);

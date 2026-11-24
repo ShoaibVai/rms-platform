@@ -1,9 +1,10 @@
 import 'dotenv/config';
+import { sql } from '@rms/db/drizzle';
 import { loadWorkerEnv } from './config/env.js';
 import { createLogger } from './core/logger.js';
 import { Metrics } from './core/metrics.js';
 import { createRedis } from './core/redis.js';
-import { createDatabase } from './core/db.js';
+import { createDatabase, closeDatabase } from './core/db.js';
 import { Dedupe } from './core/dedupe.js';
 import { StreamConsumer } from './core/stream-consumer.js';
 import { startHttpServer } from './core/http-server.js';
@@ -26,9 +27,9 @@ async function main(): Promise<void> {
   const logger = createLogger(env.LOG_LEVEL);
   const metrics = new Metrics();
   const redis = createRedis(env.REDIS_URL);
-  const prisma = createDatabase();
+  const db = createDatabase();
 
-  const relay = new OutboxRelay(prisma, redis, metrics, logger, {
+  const relay = new OutboxRelay(db, redis, metrics, logger, {
     databaseUrl: env.DATABASE_URL,
     pollMs: env.OUTBOX_POLL_MS,
     batchSize: env.OUTBOX_BATCH,
@@ -55,17 +56,17 @@ async function main(): Promise<void> {
 
   const definitions = [
     createPrintConsumer({
-      prisma,
+      db,
       transport: printerTransport,
       targets: printerTargets,
     }),
-    createInventoryConsumer(prisma),
-    createLoyaltyConsumer(prisma, {
+    createInventoryConsumer(db),
+    createLoyaltyConsumer(db, {
       pointsPerCurrencyUnit: env.LOYALTY_POINTS_PER_CURRENCY_UNIT,
       silverPoints: env.LOYALTY_SILVER_POINTS,
       goldPoints: env.LOYALTY_GOLD_POINTS,
     }),
-    createNotifyConsumer(prisma, dispatcher),
+    createNotifyConsumer(db, dispatcher),
     createReportsConsumer(redis, { ttlDays: env.REPORT_ROLLUP_TTL_DAYS }),
   ];
 
@@ -86,7 +87,7 @@ async function main(): Promise<void> {
       ),
   );
 
-  const retention = new RetentionJob(prisma, redis, metrics, logger, {
+  const retention = new RetentionJob(db, redis, metrics, logger, {
     intervalMs: env.RETENTION_INTERVAL_MS,
     outboxDays: env.OUTBOX_RETENTION_DAYS,
     voiceDays: env.VOICE_RETENTION_DAYS,
@@ -100,7 +101,7 @@ async function main(): Promise<void> {
     logger,
     checks: {
       database: async () => {
-        await prisma.$queryRaw`SELECT 1`;
+        await db.execute(sql`SELECT 1`);
         return true;
       },
       redis: async () => (await redis.ping()) === 'PONG',
@@ -133,7 +134,7 @@ async function main(): Promise<void> {
     await Promise.all(consumers.map((consumer) => consumer.stop()));
     await server.close().catch(() => undefined);
     await redis.quit().catch(() => undefined);
-    await prisma.$disconnect().catch(() => undefined);
+    await closeDatabase(db).catch(() => undefined);
     logger.info('worker stopped');
   };
 

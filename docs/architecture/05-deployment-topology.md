@@ -73,7 +73,7 @@ Scaling notes: Socket.IO Redis adapter lets any api replica emit to any socket; 
 ## 4. Environments & CI/CD
 
 - `dev` (compose) → `staging` (cloud, synthetic branch + seeded data + Playwright smoke suite) → `prod` (tagged releases).
-- Migrations: Prisma migrate, expand-contract pattern (add column → dual-write → backfill → drop), never destructive in a release.
+- Migrations: Drizzle Kit, expand-contract pattern (add column → dual-write → backfill → drop), never destructive in a release.
 - Config: 12-factor env vars (`.env.example` in repo root); per-branch settings live in DB, not env.
 
 ## 5. Backup / DR

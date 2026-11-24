@@ -1,5 +1,7 @@
-import type { PrismaClient } from '@rms/db';
 import type { Logger } from 'pino';
+import { eq } from '@rms/db/drizzle';
+import { orders, printJobs, restaurantTables } from '@rms/db/drizzle';
+import type { DatabaseClient } from '@rms/db/drizzle';
 import type { Metrics } from '../core/metrics.js';
 import type { ConsumerDefinition } from '../core/stream-consumer.js';
 import { withBranchTenant } from '../core/db.js';
@@ -7,7 +9,7 @@ import type { PrinterTarget, PrinterTransport } from '../adapters/printer.js';
 import { buildKotTicket } from '../lib/escpos.js';
 
 export interface PrintConsumerOptions {
-  prisma: PrismaClient;
+  db: DatabaseClient;
   transport: PrinterTransport;
   targets: PrinterTarget[];
 }
@@ -15,7 +17,8 @@ export interface PrintConsumerOptions {
 /**
  * KOT print consumer: `order.placed` is a full ticket, `order.item_added` is an
  * add-on ticket. A partial printer outage is logged but does not reprint on the
- * printers that already succeeded.
+ * printers that already succeeded. Every attempt is recorded in `print_jobs`
+ * (OPS-09/UI-25).
  */
 export function createPrintConsumer(options: PrintConsumerOptions): ConsumerDefinition {
   return {
@@ -50,12 +53,13 @@ export function createPrintConsumer(options: PrintConsumerOptions): ConsumerDefi
           allergy_flags: string[];
         };
 
-        const tableLabel = await withBranchTenant(options.prisma, branchId, async (tx) => {
+        const tableLabel = await withBranchTenant(options.db, branchId, async (tx) => {
           if (!payload.table_id) return null;
-          const table = await tx.restaurantTable.findUnique({
-            where: { id: payload.table_id },
-            select: { label: true },
-          });
+          const [table] = await tx
+            .select({ label: restaurantTables.label })
+            .from(restaurantTables)
+            .where(eq(restaurantTables.id, payload.table_id))
+            .limit(1);
           return table?.label ?? null;
         });
 
@@ -74,7 +78,16 @@ export function createPrintConsumer(options: PrintConsumerOptions): ConsumerDefi
             allergyCallout: item.allergy_callout,
           })),
         });
-        await sendToTargets(options, bytes, envelope.type, envelope.id, context);
+        await recordAttempt({
+          db: options.db,
+          branchId,
+          orderId: payload.order_id,
+          kind: 'kot_new',
+          bytes,
+          envelopeType: envelope.type,
+          options,
+          context,
+        });
         return;
       }
 
@@ -89,17 +102,19 @@ export function createPrintConsumer(options: PrintConsumerOptions): ConsumerDefi
           };
         };
 
-        const header = await withBranchTenant(options.prisma, branchId, async (tx) => {
-          const order = await tx.order.findUnique({
-            where: { id: payload.order_id },
-            select: {
-              orderNo: true,
-              channel: true,
-              allergyFlags: true,
-              table: { select: { label: true } },
-            },
-          });
-          return order;
+        const header = await withBranchTenant(options.db, branchId, async (tx) => {
+          const [order] = await tx
+            .select({
+              orderNo: orders.orderNo,
+              channel: orders.channel,
+              allergyFlags: orders.allergyFlags,
+              tableLabel: restaurantTables.label,
+            })
+            .from(orders)
+            .leftJoin(restaurantTables, eq(restaurantTables.id, orders.tableId))
+            .where(eq(orders.id, payload.order_id))
+            .limit(1);
+          return order ?? null;
         });
         if (!header) {
           metrics.inc('rms_worker_print_jobs_total', { outcome: 'skipped_missing_order' });
@@ -109,7 +124,7 @@ export function createPrintConsumer(options: PrintConsumerOptions): ConsumerDefi
         const bytes = buildKotTicket({
           kind: 'add',
           orderNo: header.orderNo,
-          tableLabel: header.table?.label ?? null,
+          tableLabel: header.tableLabel ?? null,
           channel: header.channel,
           placedAt: envelope.occurred_at,
           allergyFlags: header.allergyFlags,
@@ -123,7 +138,16 @@ export function createPrintConsumer(options: PrintConsumerOptions): ConsumerDefi
             },
           ],
         });
-        await sendToTargets(options, bytes, envelope.type, envelope.id, context);
+        await recordAttempt({
+          db: options.db,
+          branchId,
+          orderId: payload.order_id,
+          kind: 'kot_add',
+          bytes,
+          envelopeType: envelope.type,
+          options,
+          context,
+        });
         return;
       }
 
@@ -132,40 +156,62 @@ export function createPrintConsumer(options: PrintConsumerOptions): ConsumerDefi
   };
 }
 
-async function sendToTargets(
-  options: PrintConsumerOptions,
-  bytes: Buffer,
-  eventType: string,
-  eventId: number,
-  context: { logger: Logger; metrics: Metrics },
-): Promise<void> {
-  const failures: string[] = [];
+async function recordAttempt(input: {
+  db: DatabaseClient;
+  branchId: string;
+  orderId: string;
+  kind: 'kot_new' | 'kot_add';
+  bytes: Buffer;
+  envelopeType: string;
+  options: PrintConsumerOptions;
+  context: { logger: Logger; metrics: Metrics };
+}): Promise<void> {
   let delivered = 0;
-  for (const target of options.targets) {
+  const failures: string[] = [];
+  for (const target of input.options.targets) {
     try {
-      await options.transport.send(target, bytes);
+      await input.options.transport.send(target, input.bytes);
       delivered += 1;
     } catch (error) {
       failures.push(`${target.raw}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
+  const status =
+    delivered === input.options.targets.length ? 'printed' : delivered > 0 ? 'partial' : 'failed';
+  const error = failures.length > 0 ? failures.join('; ') : null;
+
+  await withBranchTenant(input.db, input.branchId, async (tx) => {
+    await tx.insert(printJobs).values({
+      branchId: input.branchId,
+      orderId: input.orderId,
+      kind: input.kind,
+      station: null,
+      status,
+      attempts: input.options.targets.length,
+      printerTarget: input.options.targets.map((target) => target.raw).join(','),
+      payloadHash: null,
+      error,
+      printedAt: delivered > 0 ? new Date() : null,
+    });
+  });
+
   if (delivered > 0) {
-    context.metrics.inc('rms_worker_print_jobs_total', { outcome: 'printed' }, delivered);
-    context.metrics.inc('rms_worker_print_bytes_total', {}, bytes.length);
-    context.logger.info(
-      { eventType, eventId, delivered, bytes: bytes.length },
+    input.context.metrics.inc('rms_worker_print_jobs_total', { outcome: 'printed' }, delivered);
+    input.context.metrics.inc('rms_worker_print_bytes_total', {}, input.bytes.length);
+    input.context.logger.info(
+      { eventType: input.envelopeType, delivered, bytes: input.bytes.length },
       'KOT print dispatched',
     );
   }
   if (failures.length > 0) {
-    context.logger.warn(
-      { eventType, eventId, delivered, failures },
+    input.context.logger.warn(
+      { eventType: input.envelopeType, delivered, failures },
       'one or more printers failed for this ticket',
     );
   }
   if (delivered === 0) {
-    context.metrics.inc('rms_worker_print_jobs_total', { outcome: 'failed' });
+    input.context.metrics.inc('rms_worker_print_jobs_total', { outcome: 'failed' });
     throw new Error(`all printers failed: ${failures.join('; ')}`);
   }
 }

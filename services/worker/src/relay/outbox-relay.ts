@@ -1,7 +1,9 @@
 import { Client } from 'pg';
 import type { Redis } from 'ioredis';
 import type { Logger } from 'pino';
-import type { PrismaClient } from '@rms/db';
+import { inArray, isNull, sql } from '@rms/db/drizzle';
+import { outboxEvents } from '@rms/db/drizzle';
+import type { DatabaseClient } from '@rms/db/drizzle';
 import type { EventType } from '@rms/shared-types';
 import { eventPayloadSchemas, isEventType } from '@rms/shared-types';
 import { deadLetter, refreshDlqGauge } from '../core/dlq.js';
@@ -9,14 +11,12 @@ import type { Metrics } from '../core/metrics.js';
 import { EVENTS_STREAM } from '../core/stream.js';
 
 export interface RelayRow {
-  id: bigint;
+  id: number;
   branch_id: string | null;
   event_type: string;
   payload: unknown;
   occurred_at: Date;
 }
-
-export type OutboxReader = Pick<PrismaClient, '$queryRaw' | 'outboxEvent'>;
 
 /**
  * Outbox relay (ADR-003): poll unpublished rows, XADD with `outbox_events.id`
@@ -33,7 +33,7 @@ export class OutboxRelay {
   private lockHeld = false;
 
   constructor(
-    private readonly prisma: OutboxReader,
+    private readonly db: DatabaseClient,
     private readonly redis: Redis,
     private readonly metrics: Metrics,
     private readonly logger: Logger,
@@ -115,19 +115,24 @@ export class OutboxRelay {
     if (!this.running || !this.lockHeld || this.ticking) return 0;
     this.ticking = true;
     try {
-      const rows = (await this.prisma.$queryRaw`
-        SELECT id, branch_id, event_type, payload, occurred_at
-        FROM outbox_events
-        WHERE published_at IS NULL
-        ORDER BY id ASC
-        LIMIT ${this.options.batchSize}
-      `) as RelayRow[];
+      const rows = (await this.db
+        .select({
+          id: outboxEvents.id,
+          branch_id: outboxEvents.branchId,
+          event_type: outboxEvents.eventType,
+          payload: outboxEvents.payload,
+          occurred_at: outboxEvents.occurredAt,
+        })
+        .from(outboxEvents)
+        .where(isNull(outboxEvents.publishedAt))
+        .orderBy(outboxEvents.id)
+        .limit(this.options.batchSize)) as RelayRow[];
       if (rows.length === 0) {
         this.metrics.setGauge('rms_outbox_pending', 0);
         return 0;
       }
 
-      const published: bigint[] = [];
+      const published: number[] = [];
       for (const row of rows) {
         const eventType = row.event_type;
         const schema = isEventType(eventType) ? eventPayloadSchemas[eventType] : null;
@@ -180,13 +185,17 @@ export class OutboxRelay {
       }
 
       if (published.length > 0) {
-        await this.prisma.outboxEvent.updateMany({
-          where: { id: { in: published } },
-          data: { publishedAt: new Date() },
-        });
+        await this.db
+          .update(outboxEvents)
+          .set({ publishedAt: new Date() })
+          .where(inArray(outboxEvents.id, published));
       }
 
-      const pending = await this.prisma.outboxEvent.count({ where: { publishedAt: null } });
+      const pendingRows = await this.db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(outboxEvents)
+        .where(isNull(outboxEvents.publishedAt));
+      const pending = pendingRows[0]?.count ?? 0;
       this.metrics.setGauge('rms_outbox_pending', pending);
       await refreshDlqGauge(this.redis, this.metrics);
       if (published.length > 0) {

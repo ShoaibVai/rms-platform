@@ -38,5 +38,5 @@ UTC, but Dhaka's day boundary is 18:00 UTC, so an expression index would still c
 across a local-day reset. A counter table was rejected earlier for operational weight.
 
 ## Verification
-`pnpm db:parity` (schema.sql vs Prisma migrations), `pnpm test:integration`
+`pnpm db:check && pnpm db:drift` (Drizzle journal + schema drift), `pnpm test:integration`
 (order flow writes and reads `business_date`), `pnpm typecheck`.

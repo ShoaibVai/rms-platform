@@ -1,5 +1,6 @@
-import { Prisma } from '@rms/db';
-import type { PrismaClient } from '@rms/db';
+import { and, eq, sql } from '@rms/db/drizzle';
+import { Decimal, loyaltyAccounts, loyaltyTransactions, orders } from '@rms/db/drizzle';
+import type { DatabaseClient } from '@rms/db/drizzle';
 import { withBranchTenant } from '../core/db.js';
 import type { ConsumerDefinition } from '../core/stream-consumer.js';
 
@@ -9,8 +10,8 @@ export interface LoyaltyPolicy {
   goldPoints: number;
 }
 
-export function pointsForTotal(total: Prisma.Decimal, policy: LoyaltyPolicy): number {
-  const points = new Prisma.Decimal(total).mul(policy.pointsPerCurrencyUnit).floor();
+export function pointsForTotal(total: Decimal.Value, policy: LoyaltyPolicy): number {
+  const points = new Decimal(total).mul(policy.pointsPerCurrencyUnit).floor();
   return points.lessThanOrEqualTo(0) ? 0 : points.toNumber();
 }
 
@@ -26,7 +27,7 @@ export function tierForPoints(points: number, policy: LoyaltyPolicy): 'bronze' |
  * the `(account, order, reason)` check makes replay a no-op.
  */
 export function createLoyaltyConsumer(
-  prisma: PrismaClient,
+  db: DatabaseClient,
   policy: LoyaltyPolicy,
 ): ConsumerDefinition {
   return {
@@ -38,11 +39,12 @@ export function createLoyaltyConsumer(
       if (!branchId) throw new Error('order.closed without branch_id');
       const payload = envelope.payload as { order_id: string; totals: { total: string } };
 
-      await withBranchTenant(prisma, branchId, async (tx, scope) => {
-        const order = await tx.order.findUnique({
-          where: { id: payload.order_id },
-          select: { id: true, guestId: true, total: true },
-        });
+      await withBranchTenant(db, branchId, async (tx, scope) => {
+        const [order] = await tx
+          .select({ id: orders.id, guestId: orders.guestId, total: orders.total })
+          .from(orders)
+          .where(eq(orders.id, payload.order_id))
+          .limit(1);
         if (!order) throw new Error(`order ${payload.order_id} not found for loyalty`);
         if (!order.guestId) {
           context.metrics.inc('rms_worker_loyalty_total', { outcome: 'skipped_no_guest' });
@@ -55,41 +57,51 @@ export function createLoyaltyConsumer(
           return;
         }
 
-        const existing = await tx.loyaltyTransaction.findFirst({
-          where: {
-            orgId: scope.orgId,
-            accountId: order.guestId,
-            orderId: order.id,
-            reason: 'order_accrual',
-          },
-          select: { id: true },
-        });
+        const [existing] = await tx
+          .select({ id: loyaltyTransactions.id })
+          .from(loyaltyTransactions)
+          .where(
+            and(
+              eq(loyaltyTransactions.orgId, scope.orgId),
+              eq(loyaltyTransactions.accountId, order.guestId),
+              eq(loyaltyTransactions.orderId, order.id),
+              eq(loyaltyTransactions.reason, 'order_accrual'),
+            ),
+          )
+          .limit(1);
         if (existing) {
           context.metrics.inc('rms_worker_loyalty_total', { outcome: 'duplicate' });
           return;
         }
 
-        const account = await tx.loyaltyAccount.upsert({
-          where: { orgId_guestId: { orgId: scope.orgId, guestId: order.guestId } },
-          update: { points: { increment: points } },
-          create: { orgId: scope.orgId, guestId: order.guestId, points, tier: 'bronze' },
-          select: { points: true },
-        });
-
-        const tier = tierForPoints(account.points, policy);
-        await tx.loyaltyAccount.update({
-          where: { orgId_guestId: { orgId: scope.orgId, guestId: order.guestId } },
-          data: { tier },
-        });
-
-        await tx.loyaltyTransaction.create({
-          data: {
+        const [account] = await tx
+          .insert(loyaltyAccounts)
+          .values({
             orgId: scope.orgId,
-            accountId: order.guestId,
-            delta: points,
-            reason: 'order_accrual',
-            orderId: order.id,
-          },
+            guestId: order.guestId,
+            points,
+            tier: 'bronze',
+          })
+          .onConflictDoUpdate({
+            target: [loyaltyAccounts.orgId, loyaltyAccounts.guestId],
+            set: { points: sql`${loyaltyAccounts.points} + ${points}` },
+          })
+          .returning({ points: loyaltyAccounts.points });
+        if (!account) throw new Error('loyalty account upsert returned no row');
+
+        await tx
+          .update(loyaltyAccounts)
+          .set({ tier: tierForPoints(account.points, policy) })
+          .where(
+            and(eq(loyaltyAccounts.orgId, scope.orgId), eq(loyaltyAccounts.guestId, order.guestId)),
+          );
+
+        await tx.insert(loyaltyTransactions).values({
+          orgId: scope.orgId,
+          accountId: order.guestId,
+          delta: points,
+          reason: 'order_accrual',
+          orderId: order.id,
         });
 
         context.metrics.inc('rms_worker_loyalty_total', { outcome: 'accrued' });

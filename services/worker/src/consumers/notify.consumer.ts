@@ -1,4 +1,6 @@
-import type { PrismaClient } from '@rms/db';
+import { eq } from '@rms/db/drizzle';
+import { guests, orders, reservations, restaurantTables } from '@rms/db/drizzle';
+import type { DatabaseClient } from '@rms/db/drizzle';
 import { withBranchTenant } from '../core/db.js';
 import type { ConsumerDefinition } from '../core/stream-consumer.js';
 import type { NotificationDispatcher, NotificationMessage } from '../adapters/notifier.js';
@@ -25,7 +27,7 @@ function pickContact(
  * every message is written to the durable Redis outbox first.
  */
 export function createNotifyConsumer(
-  prisma: PrismaClient,
+  db: DatabaseClient,
   dispatcher: NotificationDispatcher,
 ): ConsumerDefinition {
   return {
@@ -42,28 +44,34 @@ export function createNotifyConsumer(
       const branchId = envelope.branch_id;
       if (!branchId) throw new Error(`${envelope.type} without branch_id`);
 
-      const message = await withBranchTenant(prisma, branchId, async (tx, scope) => {
+      const message = await withBranchTenant(db, branchId, async (tx, scope) => {
         if (envelope.type === 'order.closed') {
           const payload = envelope.payload as {
             order_id: string;
             totals: { total: string };
           };
-          const order = await tx.order.findUnique({
-            where: { id: payload.order_id },
-            select: {
-              orderNo: true,
-              guest: { select: { fullName: true, email: true, phone: true, consentContact: true } },
-              table: { select: { label: true } },
-            },
-          });
+          const [order] = await tx
+            .select({
+              orderNo: orders.orderNo,
+              guestName: guests.fullName,
+              guestEmail: guests.email,
+              guestPhone: guests.phone,
+              guestConsent: guests.consentContact,
+              tableLabel: restaurantTables.label,
+            })
+            .from(orders)
+            .leftJoin(guests, eq(guests.id, orders.guestId))
+            .leftJoin(restaurantTables, eq(restaurantTables.id, orders.tableId))
+            .where(eq(orders.id, payload.order_id))
+            .limit(1);
           if (!order) throw new Error(`order ${payload.order_id} not found for notify`);
           const channel = pickContact(
-            order.guest
+            order.guestEmail || order.guestPhone
               ? {
-                  email: order.guest.email,
-                  phone: order.guest.phone,
-                  consent: order.guest.consentContact,
-                  name: order.guest.fullName,
+                  email: order.guestEmail,
+                  phone: order.guestPhone,
+                  consent: order.guestConsent ?? false,
+                  name: order.guestName,
                 }
               : null,
           );
@@ -75,7 +83,7 @@ export function createNotifyConsumer(
             to: channel.to,
             subject: `Your receipt — order ${order.orderNo}`,
             body: `Thanks for dining at ${scope.name}. Order ${order.orderNo}${
-              order.table ? ` (table ${order.table.label})` : ''
+              order.tableLabel ? ` (table ${order.tableLabel})` : ''
             } total: ${payload.totals.total} ${scope.currency}.`,
             template: 'receipt',
             data: {
@@ -93,24 +101,30 @@ export function createNotifyConsumer(
           party_size: number;
           status: string;
         };
-        const reservation = await tx.reservation.findUnique({
-          where: { id: payload.reservation_id },
-          select: {
-            slot: true,
-            partySize: true,
-            status: true,
-            table: { select: { label: true } },
-            guest: { select: { fullName: true, email: true, phone: true, consentContact: true } },
-          },
-        });
+        const [reservation] = await tx
+          .select({
+            slot: reservations.slot,
+            partySize: reservations.partySize,
+            status: reservations.status,
+            tableLabel: restaurantTables.label,
+            guestName: guests.fullName,
+            guestEmail: guests.email,
+            guestPhone: guests.phone,
+            guestConsent: guests.consentContact,
+          })
+          .from(reservations)
+          .leftJoin(guests, eq(guests.id, reservations.guestId))
+          .leftJoin(restaurantTables, eq(restaurantTables.id, reservations.tableId))
+          .where(eq(reservations.id, payload.reservation_id))
+          .limit(1);
         if (!reservation) throw new Error(`reservation ${payload.reservation_id} not found`);
         const channel = pickContact(
-          reservation.guest
+          reservation.guestEmail || reservation.guestPhone
             ? {
-                email: reservation.guest.email,
-                phone: reservation.guest.phone,
-                consent: reservation.guest.consentContact,
-                name: reservation.guest.fullName,
+                email: reservation.guestEmail,
+                phone: reservation.guestPhone,
+                consent: reservation.guestConsent ?? false,
+                name: reservation.guestName,
               }
             : null,
         );
@@ -130,7 +144,7 @@ export function createNotifyConsumer(
             reservation_id: payload.reservation_id,
             slot: reservation.slot,
             party_size: reservation.partySize,
-            table_label: reservation.table?.label ?? null,
+            table_label: reservation.tableLabel ?? null,
           },
           createdAt: new Date().toISOString(),
         } satisfies NotificationMessage;

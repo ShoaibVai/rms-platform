@@ -9,7 +9,7 @@ TEC-07 (Phase 2) needs STT → tool-calling LLM → TTS under a 1.5 s perceived-
 A dedicated **voice-gateway** process owning one WebSocket per session (PCM 16 kHz up, JSON + audio frames down), with three narrow adapter interfaces:
 
 - `STTAdapter` — default **Deepgram streaming** (Bengali + English, interim results needed for barge-in and <300 ms finals). Self-host fallback: faster-whisper.
-- `LLMAdapter` — **OpenAI-compatible** endpoint (tool calling); the interface, not the vendor, is the contract, so vLLM/self-hosted models work for on-prem.
+- `LLMAdapter` — **OpenAI-compatible** endpoint (tool calling); the interface, not the vendor, is the contract, so vLLM/self-hosted models work for on-prem. **Amended by ADR-012:** the LLM is now a Vercel AI SDK model created in `@rms/ai`; the gateway still has no DB access.
 - `TTSAdapter` — streaming, sentence-chunked; default ElevenLabs (bn+en voices), fallback Piper (local).
 
 Provider selection is **per-branch config** (`branches.voice_config`), including persona name/avatar and greeting script. The agent itself is stateless across turns except for the Redis-backed session FSM and a **server-side cart** — the LLM never holds order state, it calls tools (see voice doc §3). Menu context is injected into the system prompt (OrderWorder pattern) and refreshed on `item.sold_out`.

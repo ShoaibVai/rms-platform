@@ -1,12 +1,22 @@
-import { Prisma } from '@rms/db';
-import type { PrismaClient } from '@rms/db';
+import { and, eq, inArray, ne, sql } from '@rms/db/drizzle';
+import {
+  Decimal,
+  branchInventory,
+  ingredients,
+  inventoryMovements,
+  orderItems,
+  orders,
+  recipeItems,
+  recipes,
+} from '@rms/db/drizzle';
+import type { DatabaseClient, Transaction } from '@rms/db/drizzle';
 import { appendEvent } from '../core/outbox.js';
 import { withBranchTenant } from '../core/db.js';
 import type { ConsumerDefinition } from '../core/stream-consumer.js';
 
 export interface RecipeForDeduction {
   menuItemId: string;
-  items: Array<{ ingredientId: string; qtyPerPortion: Prisma.Decimal }>;
+  items: Array<{ ingredientId: string; qtyPerPortion: Decimal }>;
 }
 
 /**
@@ -14,11 +24,11 @@ export interface RecipeForDeduction {
  * arithmetic is tested without Postgres.
  */
 export function computeIngredientQuantities(
-  recipes: RecipeForDeduction[],
+  recipesForItems: RecipeForDeduction[],
   lines: Array<{ menuItemId: string; qty: number }>,
-): Map<string, Prisma.Decimal> {
-  const byItem = new Map(recipes.map((recipe) => [recipe.menuItemId, recipe]));
-  const totals = new Map<string, Prisma.Decimal>();
+): Map<string, Decimal> {
+  const byItem = new Map(recipesForItems.map((recipe) => [recipe.menuItemId, recipe]));
+  const totals = new Map<string, Decimal>();
 
   for (const line of lines) {
     const recipe = byItem.get(line.menuItemId);
@@ -32,7 +42,7 @@ export function computeIngredientQuantities(
   return totals;
 }
 
-export function createInventoryConsumer(prisma: PrismaClient): ConsumerDefinition {
+export function createInventoryConsumer(db: DatabaseClient): ConsumerDefinition {
   return {
     name: 'inventory-deduct',
     group: 'worker-inventory',
@@ -48,36 +58,58 @@ export function createInventoryConsumer(prisma: PrismaClient): ConsumerDefinitio
       const lineIds = payload.lines.map((line) => line.line_id);
       if (lineIds.length === 0) return;
 
-      await withBranchTenant(prisma, branchId, async (tx) => {
-        const order = await tx.order.findUnique({
-          where: { id: payload.order_id },
-          include: {
-            items: {
-              where: { id: { in: lineIds }, status: { not: 'voided' } },
-              select: { menuItemId: true, qty: true, id: true },
-            },
-          },
-        });
+      await withBranchTenant(db, branchId, async (tx) => {
+        const order = await findOrder(tx, payload.order_id);
         if (!order) throw new Error(`order ${payload.order_id} not found for deduction`);
-        if (order.items.length === 0) {
+
+        const firedItems = await tx
+          .select({
+            id: orderItems.id,
+            menuItemId: orderItems.menuItemId,
+            qty: orderItems.qty,
+          })
+          .from(orderItems)
+          .where(
+            and(
+              eq(orderItems.orderId, payload.order_id),
+              inArray(orderItems.id, lineIds),
+              ne(orderItems.status, 'voided'),
+            ),
+          );
+        if (firedItems.length === 0) {
           context.metrics.inc('rms_worker_inventory_deductions_total', {
             outcome: 'skipped_no_fired_lines',
           });
           return;
         }
 
-        const menuItemIds = [...new Set(order.items.map((item) => item.menuItemId))];
-        const recipes = await tx.recipe.findMany({
-          where: { menuItemId: { in: menuItemIds }, isCurrent: true },
-          include: { items: { select: { ingredientId: true, qtyPerPortion: true } } },
-        });
+        const menuItemIds = [...new Set(firedItems.map((item) => item.menuItemId))];
+        const recipeRows = await tx
+          .select({
+            menuItemId: recipes.menuItemId,
+            ingredientId: recipeItems.ingredientId,
+            qtyPerPortion: recipeItems.qtyPerPortion,
+          })
+          .from(recipes)
+          .innerJoin(recipeItems, eq(recipeItems.recipeId, recipes.id))
+          .where(and(inArray(recipes.menuItemId, menuItemIds), eq(recipes.isCurrent, true)));
+
+        const byItem = new Map<string, RecipeForDeduction>();
+        for (const row of recipeRows) {
+          const entry = byItem.get(row.menuItemId) ?? {
+            menuItemId: row.menuItemId,
+            items: [],
+          };
+          entry.items.push({
+            ingredientId: row.ingredientId,
+            qtyPerPortion: new Decimal(row.qtyPerPortion),
+          });
+          byItem.set(row.menuItemId, entry);
+        }
 
         const quantities = computeIngredientQuantities(
-          recipes.map((recipe) => ({
-            menuItemId: recipe.menuItemId,
-            items: recipe.items,
-          })),
-          order.items.map((item) => ({ menuItemId: item.menuItemId, qty: item.qty })),
+          [...byItem.values()],
+          firedItems.map((item) => ({ menuItemId: item.menuItemId, qty: item.qty })),
         );
 
         if (quantities.size === 0) {
@@ -88,41 +120,52 @@ export function createInventoryConsumer(prisma: PrismaClient): ConsumerDefinitio
         }
 
         for (const [ingredientId, qty] of quantities) {
-          const existing = await tx.$queryRaw<Array<{ id: bigint }>>`
-            SELECT id FROM inventory_movements
-            WHERE branch_id = ${branchId}::uuid
-              AND ingredient_id = ${ingredientId}::uuid
-              AND movement_type = 'sale'
-              AND reference->>'event_id' = ${envelope.id.toString()}
-            LIMIT 1
-          `;
+          const existing = await tx
+            .select({ id: inventoryMovements.id })
+            .from(inventoryMovements)
+            .where(
+              and(
+                eq(inventoryMovements.branchId, branchId),
+                eq(inventoryMovements.ingredientId, ingredientId),
+                eq(inventoryMovements.movementType, 'sale'),
+                sql`${inventoryMovements.reference}->>'event_id' = ${envelope.id.toString()}`,
+              ),
+            )
+            .limit(1);
           if (existing.length > 0) continue;
 
-          const after = await tx.branchInventory.upsert({
-            where: {
-              branchId_ingredientId: { branchId, ingredientId },
-            },
-            update: { qtyOnHand: { decrement: qty } },
-            create: {
+          const [after] = await tx
+            .insert(branchInventory)
+            .values({
               branchId,
               ingredientId,
-              qtyOnHand: qty.negated(),
-              reorderLevel: new Prisma.Decimal(0),
-            },
-          });
-          const previous = after.qtyOnHand.plus(qty);
-
-          await tx.inventoryMovement.create({
-            data: {
-              branchId,
-              ingredientId,
-              delta: qty.negated(),
-              movementType: 'sale',
-              reference: {
-                event_id: envelope.id,
-                order_id: order.id,
-                line_ids: order.items.map((item) => item.id),
+              qtyOnHand: qty.negated().toFixed(3),
+              reorderLevel: '0',
+            })
+            .onConflictDoUpdate({
+              target: [branchInventory.branchId, branchInventory.ingredientId],
+              set: {
+                qtyOnHand: sql`${branchInventory.qtyOnHand} - ${qty.toFixed(3)}`,
+                updatedAt: new Date(),
               },
+            })
+            .returning({
+              qtyOnHand: branchInventory.qtyOnHand,
+              reorderLevel: branchInventory.reorderLevel,
+            });
+          if (!after) throw new Error('branch inventory upsert returned no row');
+
+          const previous = new Decimal(after.qtyOnHand).plus(qty);
+
+          await tx.insert(inventoryMovements).values({
+            branchId,
+            ingredientId,
+            delta: qty.negated().toFixed(3),
+            movementType: 'sale',
+            reference: {
+              event_id: envelope.id,
+              order_id: order.id,
+              line_ids: firedItems.map((item) => item.id),
             },
           });
 
@@ -140,12 +183,13 @@ export function createInventoryConsumer(prisma: PrismaClient): ConsumerDefinitio
 
           const crossedBelow =
             previous.greaterThan(after.reorderLevel) &&
-            after.qtyOnHand.lessThanOrEqualTo(after.reorderLevel);
+            new Decimal(after.qtyOnHand).lessThanOrEqualTo(after.reorderLevel);
           if (crossedBelow) {
-            const ingredient = await tx.ingredient.findUnique({
-              where: { id: ingredientId },
-              select: { name: true, unit: true },
-            });
+            const [ingredient] = await tx
+              .select({ name: ingredients.name, unit: ingredients.unit })
+              .from(ingredients)
+              .where(eq(ingredients.id, ingredientId))
+              .limit(1);
             await appendEvent(tx, {
               aggregateType: 'ingredient',
               aggregateId: ingredientId,
@@ -154,8 +198,8 @@ export function createInventoryConsumer(prisma: PrismaClient): ConsumerDefinitio
               payload: {
                 ingredient_id: ingredientId,
                 name: ingredient?.name ?? ingredientId,
-                qty_on_hand: after.qtyOnHand.toFixed(3),
-                reorder_level: after.reorderLevel.toFixed(3),
+                qty_on_hand: after.qtyOnHand,
+                reorder_level: after.reorderLevel,
                 unit: ingredient?.unit,
               },
             });
@@ -170,4 +214,13 @@ export function createInventoryConsumer(prisma: PrismaClient): ConsumerDefinitio
       });
     },
   };
+}
+
+async function findOrder(tx: Transaction, orderId: string): Promise<{ id: string } | null> {
+  const [order] = await tx
+    .select({ id: orders.id })
+    .from(orders)
+    .where(eq(orders.id, orderId))
+    .limit(1);
+  return order ?? null;
 }

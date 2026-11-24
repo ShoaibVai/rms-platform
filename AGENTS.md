@@ -464,10 +464,11 @@ inventory, recipes, purchasing, floor plan, reservations, reports/insights, CRM/
 reviews, settings/RBAC, staffing, merchant payment QR). Merchant QR settlement is ADR-009;
 gateway adapters remain disabled stubs.
 
-**Migration status (ADR-010…015):** Stage 0 baseline is committed; Stage 1
-(`packages/db` Drizzle schema/migrations/seed) is green — 53 tables, 4 migrations,
-RLS lint, `db:check`, `db:drift`, `db:baseline:verify`, seed twice. Stages 2–6
-(`packages/ai`, worker, Hono API, PWAs) are not started.
+**Migration status (ADR-010…015):** Stages 0–3 are green —
+`packages/db` Drizzle schema/migrations/RLS/seed; `packages/ai` + AI SDK voice
+gateway; worker on Drizzle with the `print_jobs` ledger. Stage 4 (Hono API +
+`AppType`) and Stage 5 (PWA alignment) are not started; the Nest API remains on
+Prisma until Stage 4.
 
 ---
 

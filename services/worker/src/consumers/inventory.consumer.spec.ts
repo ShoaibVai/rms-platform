@@ -1,8 +1,8 @@
-import { Prisma } from '@rms/db';
+import { Decimal } from '@rms/db/drizzle';
 import { describe, expect, it } from 'vitest';
 import { computeIngredientQuantities } from './inventory.consumer.js';
 
-const dec = (value: string): Prisma.Decimal => new Prisma.Decimal(value);
+const dec = (value: string): Decimal => new Decimal(value);
 
 describe('inventory deduction math', () => {
   it('aggregates recipe quantities across lines and menu items', () => {

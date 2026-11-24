@@ -12,7 +12,6 @@
     "test": "vitest run --root ../.. services/worker/src"
   },
   "dependencies": {
-    "@prisma/client": "^6.2.1",
     "@rms/db": "workspace:*",
     "@rms/shared-types": "workspace:*",
     "dotenv": "^16.6.1",

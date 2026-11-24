@@ -7,7 +7,7 @@ so this process never holds a socket server.
 | Consumer           | Group              | Trigger                                       | Effect                                                                                                  |
 | ------------------ | ------------------ | --------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
 | `outbox-relay`     | —                  | poll 200 ms + `LISTEN rms_outbox`             | XADD to `rms:events` with `outbox_events.id`; mark `published_at`                                       |
-| `kot-print`        | `worker-kot-print` | `order.placed`, `order.item_added`            | ESC/POS KOT to `PRINTER_ENDPOINTS` (`tcp://host:9100`)                                                  |
+| `kot-print`        | `worker-kot-print` | `order.placed`, `order.item_added`            | ESC/POS KOT to `PRINTER_ENDPOINTS`; writes `print_jobs` status/attempts (OPS-09/UI-25)                  |
 | `inventory-deduct` | `worker-inventory` | `order.fired`                                 | recipe × qty → `inventory_movements` + `branch_inventory`; `inventory.deducted` / `inventory.low_stock` |
 | `notify`           | `worker-notify`    | `order.closed`, `reservation.created/updated` | receipt / confirmation to the durable Redis notification outbox                                         |
 | `loyalty`          | `worker-loyalty`   | `order.closed`                                | idempotent `loyalty_transactions` accrual + tier update                                                 |
@@ -20,10 +20,12 @@ malformed deliveries go to `rms:events:dlq` with `reason`, `consumer`, `stream_i
 stall a group. The relay holds a Postgres advisory lock (`rms:outbox:relay`) so extra
 replicas become standbys rather than duplicate publishers.
 
-BullMQ is reserved for future long-running jobs (XLSX/PDF report builds once the reports
-module and object storage land in Phase 4). Phase 3 event fan-out uses Redis Streams
-consumer groups, which is the ADR-003 contract; adding a second queue for the same work
-would be an unnecessary transport.
+Database access is **Drizzle** (`@rms/db/drizzle`), not Prisma. Every tenant write runs
+inside `withBranchTenant`, and the relay keeps a direct `pg` connection for
+`LISTEN`/advisory locks (transaction-pooling proxies would break `LISTEN`).
+
+BullMQ is not used. Phase 3 event fan-out uses Redis Streams consumer groups, which is the
+ADR-003 contract; adding a second queue for the same work would be an unnecessary transport.
 
 ## Run
 

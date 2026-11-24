@@ -237,6 +237,17 @@ describe.skipIf(!enabled)('worker flow (Phase 3 exit gate)', () => {
       printerBytes.toString('utf8').includes(order.order_no) ? true : null,
     );
 
+    const printJob = await waitFor('print job ledger', async () => {
+      const result = await owner.query<{ status: string }>(
+        `SELECT status FROM print_jobs
+         WHERE branch_id = $1 AND order_id = $2
+         ORDER BY created_at DESC LIMIT 1`,
+        [BRANCH, order.id],
+      );
+      return result.rows[0] ?? null;
+    });
+    expect(printJob.status).toBe('printed');
+
     const movement = await waitFor('inventory movement', async () => {
       const result = await owner.query<{ delta: string }>(
         `SELECT delta::text AS delta FROM inventory_movements
