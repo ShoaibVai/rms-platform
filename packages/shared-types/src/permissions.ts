@@ -33,6 +33,13 @@ export const ROLES = ['waiter', 'chef', 'expo', 'manager', 'admin', 'owner'] as 
 export type RoleKey = (typeof ROLES)[number];
 export const roleKeySchema = z.enum(ROLES);
 
+/**
+ * Roles that may reach the admin surface when a route declares no explicit
+ * permission (TEC-09 layer 1). Routes with a permission are gated by that
+ * permission alone, matching the former `PermissionsGuard` semantics.
+ */
+export const ADMIN_ROLES: readonly RoleKey[] = ['manager', 'admin', 'owner'];
+
 export const DEFAULT_ROLE_PERMISSIONS: Record<RoleKey, readonly PermissionKey[]> = {
   waiter: ['orders.create', 'orders.fire', 'orders.void.own'],
   chef: ['kds.bump', 'menu.publish', 'menu.overrides'],

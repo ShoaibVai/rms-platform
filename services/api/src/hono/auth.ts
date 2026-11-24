@@ -1,5 +1,5 @@
 import type { MiddlewareHandler } from 'hono';
-import type { PermissionKey } from '@rms/shared-types';
+import { ADMIN_ROLES, type PermissionKey } from '@rms/shared-types';
 import {
   currentRequestContext,
   setActor,
@@ -120,8 +120,7 @@ export function requireManager(container: HonoContainer): MiddlewareHandler {
     const actor = currentRequestContext()?.actor;
     if (!actor) throw unauthorized();
     if (actor.kind !== 'staff') throw forbidden('This action requires a staff role');
-    const adminRoles = ['manager', 'admin', 'owner'];
-    if (!actor.roleKeys.some((role) => adminRoles.includes(role))) {
+    if (!actor.roleKeys.some((role) => ADMIN_ROLES.includes(role))) {
       throw forbidden('Admin surface requires a manager or higher role');
     }
     const permissions = await container.roles.permissionsFor(actor.orgId, actor.roleKeys);

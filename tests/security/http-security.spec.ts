@@ -7,10 +7,31 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  ADMIN_ROLES,
+  ROLES,
+  roleHasPermission,
+  type RoleKey,
+} from '../../packages/shared-types/src/index.js';
+import {
+  HONO_ROUTE_POLICIES,
+  routeKey,
+  type HonoRoutePolicy,
+} from '../../services/api/src/hono/route-manifest.js';
 
 /**
- * HTTP security gates (TEC-09, ADR-004): RBAC denial, cross-branch IDOR,
- * stale guest-token replay and /g rate limiting.
+ * HTTP security gates (TEC-09, ADR-004, docs/security §7.3).
+ *
+ * Two layers:
+ * 1. A complete `(role, endpoint)` matrix driven by `route-manifest.ts`. Every
+ *    route × actor pair has an explicit expected outcome: allow, or deny with
+ *    401/403. A new route without a manifest entry fails `pnpm test` (parity
+ *    spec); a route whose guard does not match its manifest policy fails here.
+ * 2. The documented abuse probes: cross-branch IDOR, stale guest tokens, `/g`
+ *    rate limiting and service-token scoping.
+ *
+ * The suite targets the Hono entrypoint (`dist/hono/main.js`) because it is the
+ * cutover target (ADR-010) and owns the route manifest.
  */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const API_DIR = path.join(ROOT, 'services/api');
@@ -21,6 +42,25 @@ const ownerUrl = process.env.MIGRATE_DATABASE_URL ?? process.env.DATABASE_URL;
 const enabled = Boolean(ownerUrl);
 
 const BRANCH_1 = '00000000-0000-4000-8000-000000000011';
+const ROUTE_NOT_FOUND_DETAIL = 'The requested route does not exist.';
+const ROUTE_NOT_FOUND_TYPE = 'https://rms.example/errors/not-found';
+
+type Credential = 'anonymous' | 'guest' | 'staff' | 'service';
+
+interface Actor {
+  name: string;
+  credential: Credential;
+  token?: string;
+  role?: RoleKey;
+}
+
+interface MatrixViolation {
+  actor: string;
+  route: string;
+  expected: 'allow' | 'deny';
+  status: number;
+  detail?: string;
+}
 
 async function api<T = Record<string, unknown>>(
   route: string,
@@ -58,35 +98,154 @@ async function waitForHealth(timeoutMs = 30_000): Promise<void> {
   throw new Error('api did not become healthy');
 }
 
+/** Substitutes UUID path params so the request reaches authorization, not parsing. */
+function concretePath(template: string): string {
+  return template.replace(/:([a-zA-Z]+)/g, (_match, name: string) =>
+    name === 'key' ? 'demo_key' : BRANCH_1,
+  );
+}
+
+function requestBody(route: HonoRoutePolicy): unknown {
+  return route.method === 'GET' || route.method === 'DELETE' ? undefined : {};
+}
+
+/**
+ * The single source of truth for "may this actor call this route?" — derived
+ * from the manifest surface and the default role → permission map that seeds
+ * `role_permissions` (docs/security §3).
+ */
+function expectedOutcome(route: HonoRoutePolicy, actor: Actor): 'allow' | 'deny' {
+  switch (route.surface) {
+    case 'public':
+    case 'webhook':
+      return 'allow';
+    case 'guest':
+      return actor.credential === 'guest' ? 'allow' : 'deny';
+    case 'internal':
+      return actor.credential === 'service' ? 'allow' : 'deny';
+    case 'staff':
+    case 'admin': {
+      if (actor.credential !== 'staff' || !actor.role) return 'deny';
+      if (route.permission) {
+        return roleHasPermission(actor.role, route.permission) ? 'allow' : 'deny';
+      }
+      if (route.surface === 'admin') {
+        return ADMIN_ROLES.includes(actor.role) ? 'allow' : 'deny';
+      }
+      return 'allow';
+    }
+    default: {
+      const exhaustive: never = route.surface;
+      throw new Error(`Unhandled surface ${String(exhaustive)}`);
+    }
+  }
+}
+
+function describeViolation(
+  actor: Actor,
+  route: HonoRoutePolicy,
+  expected: 'allow' | 'deny',
+  result: { status: number; body: unknown },
+): MatrixViolation | null {
+  const body = result.body as { detail?: unknown; type?: unknown } | null;
+  const detail = typeof body?.detail === 'string' ? body.detail : undefined;
+
+  if (expected === 'deny') {
+    return result.status === 401 || result.status === 403
+      ? null
+      : { actor: actor.name, route: routeKey(route), expected, status: result.status, detail };
+  }
+
+  // "Allowed" means the authorization layer let the request through. The handler
+  // may still reject the placeholder payload (400/404/409), but it must never be
+  // refused by authn/authz and must never fall through to the route-level 404.
+  const refused = result.status === 401 || result.status === 403;
+  const routeMissing = result.status === 404 && detail === ROUTE_NOT_FOUND_DETAIL;
+  if (!refused && !routeMissing) return null;
+  return {
+    actor: actor.name,
+    route: routeKey(route),
+    expected,
+    status: result.status,
+    detail: routeMissing ? ROUTE_NOT_FOUND_TYPE : detail,
+  };
+}
+
+describe('route policy manifest', () => {
+  const keys = HONO_ROUTE_POLICIES.map(routeKey);
+
+  it('has no duplicate method/path pairs', () => {
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it('defines an outcome for every actor × endpoint pair', () => {
+    const actors: Actor[] = [
+      { name: 'anonymous', credential: 'anonymous' },
+      { name: 'guest', credential: 'guest' },
+      { name: 'service', credential: 'service' },
+      ...ROLES.map((role) => ({ name: role, credential: 'staff' as const, role })),
+    ];
+
+    for (const route of HONO_ROUTE_POLICIES) {
+      for (const actor of actors) {
+        expect(['allow', 'deny']).toContain(expectedOutcome(route, actor));
+      }
+    }
+  });
+
+  it('keeps admin routes without a permission manager-only', () => {
+    const managerOnly = HONO_ROUTE_POLICIES.filter(
+      (route) => route.surface === 'admin' && !route.permission,
+    ).map(routeKey);
+    expect(managerOnly).toEqual(['GET /a/branches', 'GET /a/branches/:id/switch']);
+  });
+});
+
 describe.skipIf(!enabled)('HTTP security gates', () => {
   let child: ChildProcess;
   let owner: Client;
-  let manager: string;
-  let waiter: string;
+  const actors = new Map<string, Actor>();
 
   beforeAll(async () => {
-    child = spawn(process.execPath, ['dist/main.js'], {
+    child = spawn(process.execPath, ['dist/hono/main.js'], {
       cwd: API_DIR,
       env: {
         ...process.env,
         NODE_ENV: 'test',
         API_PORT: String(PORT),
         OUTBOX_RELAY_IN_API: 'false',
+        HONO_SOCKET_EMITTER: 'false',
         SOCKET_CONSUMER_GROUP: 'api-sockets-security',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString();
-      if (!text.includes('Nest')) process.stderr.write(text);
-    });
+    child.stderr?.on('data', (chunk: Buffer) => process.stderr.write(chunk));
     await waitForHealth();
 
     owner = new Client({ connectionString: ownerUrl });
     await owner.connect();
 
-    manager = await login('manager@demo.rms');
-    waiter = await login('waiter@demo.rms');
+    actors.set('anonymous', { name: 'anonymous', credential: 'anonymous' });
+
+    for (const role of ROLES) {
+      const token = await login(`${role}@demo.rms`);
+      actors.set(role, { name: role, credential: 'staff', role, token });
+    }
+
+    const guest = await api<{ session_token: string }>('/g/session', {
+      method: 'POST',
+      body: { qr_token: 'qr-branch-1-t09' },
+    });
+    expect(guest.status).toBe(201);
+    actors.set('guest', {
+      name: 'guest',
+      credential: 'guest',
+      token: guest.body.session_token,
+    });
+
+    const serviceToken = process.env.INTERNAL_SERVICE_TOKEN;
+    if (!serviceToken) throw new Error('INTERNAL_SERVICE_TOKEN is required');
+    actors.set('service', { name: 'service', credential: 'service', token: serviceToken });
   }, 60_000);
 
   afterAll(async () => {
@@ -115,8 +274,14 @@ describe.skipIf(!enabled)('HTTP security gates', () => {
     return result.body.session_token;
   }
 
+  function actor(name: string): Actor {
+    const found = actors.get(name);
+    if (!found) throw new Error(`Unknown actor ${name}`);
+    return found;
+  }
+
   it('denies a waiter token on the admin surface', async () => {
-    const result = await api('/a/branches', { token: waiter });
+    const result = await api('/a/branches', { token: actor('waiter').token });
     expect(result.status).toBe(403);
     expect(result.body).toMatchObject({ type: expect.stringContaining('forbidden'), status: 403 });
   });
@@ -124,7 +289,7 @@ describe.skipIf(!enabled)('HTTP security gates', () => {
   it('rejects a branch-scoped token touching another branch (IDOR)', async () => {
     const switched = await api<{ session_token: string; branch_id: string }>(
       `/a/branches/${BRANCH_1}/switch`,
-      { token: manager },
+      { token: actor('manager').token },
     );
     expect(switched.status).toBe(200);
     expect(switched.body.branch_id).toBe(BRANCH_1);
@@ -178,7 +343,7 @@ describe.skipIf(!enabled)('HTTP security gates', () => {
 
     const patched = await api(`/s/tables/${tableId}`, {
       method: 'PATCH',
-      token: manager,
+      token: actor('manager').token,
       body: { status: 'available' },
       // branch scope comes from the token; manager carries both branches
     });
@@ -243,4 +408,37 @@ describe.skipIf(!enabled)('HTTP security gates', () => {
     });
     expect(missing.status).toBe(404);
   });
+
+  it('enforces every role × endpoint pair from the route manifest', async () => {
+    const violations: MatrixViolation[] = [];
+
+    // Deterministic order keeps failures readable and the guest session under
+    // its 60 req/min budget (only the guest actor reaches the rate limiter).
+    for (const name of ['anonymous', 'guest', 'service', ...ROLES] satisfies string[]) {
+      const current = actor(name);
+      for (const route of HONO_ROUTE_POLICIES) {
+        const result = await api(concretePath(route.path), {
+          method: route.method,
+          token: current.token,
+          body: requestBody(route),
+        });
+        const violation = describeViolation(
+          current,
+          route,
+          expectedOutcome(route, current),
+          result,
+        );
+        if (violation) violations.push(violation);
+      }
+    }
+
+    expect(
+      violations,
+      `authorization drifted from the route manifest:\n${violations
+        .map(
+          (v) => `${v.actor} ${v.route} expected=${v.expected} got=${v.status} ${v.detail ?? ''}`,
+        )
+        .join('\n')}`,
+    ).toEqual([]);
+  }, 180_000);
 });

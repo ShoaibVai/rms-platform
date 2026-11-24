@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { LOCALES, PERMISSION_KEYS, PREP_STATIONS, TABLE_STATUSES } from '@rms/shared-types';
 import { currentRequestContext } from '../platform/request-context.js';
 import { badRequest, forbidden, rateLimited } from '../platform/problems.js';
-import { guestAuth, requirePermission, serviceAuth, staffAuth } from './auth.js';
+import { guestAuth, requireManager, requirePermission, serviceAuth, staffAuth } from './auth.js';
 import type { HonoContainer } from './container.js';
 import { requestContext } from './context.js';
 import { idempotency } from './idempotency.js';
@@ -898,7 +898,7 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .get('/a/branches', async (c) => {
+    .get('/a/branches', requireManager(container), async (c) => {
       const actor = staffActor();
       return c.json(await container.tenancy.listBranches(actor.orgId), 200);
     })
@@ -934,15 +934,11 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .get('/a/branches/:id/switch', async (c) => {
+    .get('/a/branches/:id/switch', requireManager(container), async (c) => {
       const actor = staffActor();
       const branchId = uuidParam(c, 'id');
       if (!actor.branchIds.includes(branchId))
         throw forbidden('Branch is outside your token scope');
-      const adminRoles = ['manager', 'admin', 'owner'];
-      if (!actor.roleKeys.some((role) => adminRoles.includes(role))) {
-        throw forbidden('Admin surface requires a manager or higher role');
-      }
       return c.json(
         await container.auth.switchBranch(
           actor.staffId,
