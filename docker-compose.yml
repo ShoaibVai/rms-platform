@@ -136,6 +136,7 @@ services:
       - '80:80'
     volumes:
       - ./infra/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./infra/nginx/webhook-allow.conf:/etc/nginx/webhook-allow.conf:ro
       - ./infra/certs:/etc/nginx/certs:ro
       - ./apps/guest-web/dist:/usr/share/nginx/html/guest:ro
       - ./apps/staff-app/dist:/usr/share/nginx/html/staff:ro

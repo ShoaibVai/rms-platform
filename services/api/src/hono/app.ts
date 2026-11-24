@@ -1470,14 +1470,17 @@ export function createHonoApp(container: HonoContainer) {
       },
     )
     .post('/webhooks/payments/stripe', async (c) => {
-      const raw = Buffer.from(await c.req.text(), 'utf8');
+      // Signature covers the exact bytes the provider sent (ADR-007). Read the
+      // body as an ArrayBuffer; text() would decode+re-encode and could change
+      // the HMAC input. nginx streams the body unchanged (proxy_pass only).
+      const raw = Buffer.from(await c.req.arrayBuffer());
       return c.json(
         await container.payments.handleStripe(raw, c.req.header('stripe-signature')),
         200,
       );
     })
     .post('/webhooks/payments/razorpay', async (c) => {
-      const raw = Buffer.from(await c.req.text(), 'utf8');
+      const raw = Buffer.from(await c.req.arrayBuffer());
       return c.json(
         await container.payments.handleRazorpay(raw, c.req.header('x-razorpay-signature')),
         200,

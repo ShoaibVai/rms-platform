@@ -26,10 +26,11 @@ flowchart TB
     API <--> PAYP
     VG <--> AIP
     app --> data
-    WH["Provider webhooks"] -->|"signature-verified, /webhooks only"| API
+    WH["Provider webhooks"] -->|"raw body + HMAC"| WHV["nginx :8443 internal vhost"]
+    WHV --> API
 ```
 
-Firewall rules: only nginx 443 exposed; api/worker/voice-gateway reachable from nginx; data zone reachable only from app zone; egress from app zone restricted to an allow-list (gateway domains, AI providers, SMTP).
+Firewall rules: only nginx 443 exposed publicly; api/worker/voice-gateway reachable from nginx; data zone reachable only from app zone; egress from app zone restricted to an allow-list (gateway domains, AI providers, SMTP). Provider webhooks do **not** traverse the public vhost: `https://…/webhooks/*` answers 404, and callbacks are forwarded to the internal 8443 listener whose `allow` list lives in `infra/nginx/webhook-allow.conf` (default deny). The API verifies the signature over the exact request bytes.
 
 ## 2. Authentication
 
