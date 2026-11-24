@@ -152,6 +152,13 @@ describe('voice channel contract', () => {
     ).toBe(true);
     expect(
       voiceServerFrameSchema.safeParse({
+        type: 'menu.highlight',
+        item_ids: [ITEM_ID],
+        scroll: true,
+      }).success,
+    ).toBe(true);
+    expect(
+      voiceServerFrameSchema.safeParse({
         type: 'agent.state',
         state: 'teleporting',
       }).success,

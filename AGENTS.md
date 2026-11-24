@@ -259,19 +259,24 @@ Rules:
   voids are last-write-wins with post-sync manager approval; KDS bumps are idempotent.
 - Never hide offline state. UI-26/UI-43 behavior is part of the contract.
 
-### F. Voice pipeline — ADR-005
+### F. Voice pipeline — ADR-005 / ADR-012
 
 - `voice-gateway` is a separate process. It has **no database access**; it calls
   `api /i` with the service token.
-- Three narrow interfaces: `STTAdapter`, `LLMAdapter`, `TTSAdapter`. Provider choice
-  comes from `branches.voice_config`; never branch on vendor at a call site.
+- Two narrow adapters remain: `STTAdapter`, `TTSAdapter`. The LLM is a Vercel AI
+  SDK model created in `@rms/ai` from `branches.voice_config`; never branch on a
+  vendor at a call site.
+- Tools are built per turn from the effective branch menu. 86'd items are absent
+  from the Zod enum; modifiers are validated against the item. The gateway has no
+  DB, so the server port revalidates inside the transaction.
 - The agent is stateless across turns except for the Redis session FSM and the
   **server-side cart**. The LLM never holds order state; it calls tools.
-- Guardrails: ≤ 4 tool calls per turn, 12 s turn timeout, server-side ID resolution,
-  three consecutive failures → human handoff.
+- Guardrails: `stopWhen: isStepCount(4)`, 12 s timeout, server-side ID/price
+  resolution, three consecutive failures → human handoff.
 - Raw audio is never persisted. Transcripts follow the branch retention policy
   (default 30 days).
-- Latency budget: perceived first audio ≤ 1.3 s; final response ≤ 1.5 s.
+- Latency budget: perceived first audio ≤ 1.3 s; final response ≤ 1.5 s. Stream
+  `result.stream` text deltas into sentence-chunked TTS; never wait for full text.
 
 ### G. Payments — ADR-007
 

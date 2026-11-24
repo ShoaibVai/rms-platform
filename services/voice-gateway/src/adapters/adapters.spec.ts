@@ -7,7 +7,6 @@ import { WebSocketServer } from 'ws';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DeepgramSttAdapter } from './stt/deepgram.js';
 import { WhisperHttpSttAdapter } from './stt/whisper-http.js';
-import { OpenAiCompatibleLlmAdapter } from './llm/openai-compatible.js';
 import { ElevenLabsTtsAdapter } from './tts/elevenlabs.js';
 
 const fixture = (name: string): Buffer =>
@@ -107,31 +106,6 @@ describe('recorded adapter contracts (ADR-005)', () => {
     });
 
     await expect(final).resolves.toBe('two chicken biryanis please');
-  });
-
-  it('maps the recorded OpenAI-compatible tool call', async () => {
-    const body = fixture('openai-tool-call.json');
-    const port = await httpServer((_request, response) => {
-      response.writeHead(200, { 'content-type': 'application/json' });
-      response.end(body);
-    });
-    const adapter = new OpenAiCompatibleLlmAdapter({
-      baseUrl: `http://127.0.0.1:${port}`,
-      apiKey: 'test-key',
-      model: 'recorded-model',
-    });
-    const result = await adapter.complete({
-      messages: [{ role: 'user', content: 'two chicken biryanis' }],
-      tools: [],
-    });
-
-    expect(result.toolCalls).toHaveLength(1);
-    expect(result.toolCalls[0]?.name).toBe('add_item');
-    expect(result.toolCalls[0]?.arguments).toEqual({
-      menu_item_id: '00000000-0000-4000-8000-000000000201',
-      qty: 2,
-      notes: null,
-    });
   });
 
   it('streams the recorded ElevenLabs audio chunks', async () => {

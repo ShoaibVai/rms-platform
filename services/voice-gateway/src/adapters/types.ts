@@ -18,40 +18,6 @@ export interface STTAdapter {
   close(): Promise<void>;
 }
 
-export type LlmRole = 'system' | 'user' | 'assistant' | 'tool';
-
-export interface LlmToolCall {
-  id: string;
-  name: string;
-  arguments: unknown;
-}
-
-export interface LlmMessage {
-  role: LlmRole;
-  content: string;
-  toolCallId?: string;
-  toolCalls?: LlmToolCall[];
-}
-
-export interface LlmTool {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>;
-}
-
-export interface LlmResult {
-  text: string;
-  toolCalls: LlmToolCall[];
-}
-
-export interface LLMAdapter {
-  complete(input: {
-    messages: LlmMessage[];
-    tools: LlmTool[];
-    signal?: AbortSignal;
-  }): Promise<LlmResult>;
-}
-
 export interface TTSAdapter {
   synthesize(
     text: string,
@@ -60,9 +26,12 @@ export interface TTSAdapter {
   close(): Promise<void>;
 }
 
+/**
+ * The LLM is no longer an adapter: `@rms/ai` owns the model + tool loop via the
+ * Vercel AI SDK (ADR-012). Provider ids still travel in this set for telemetry.
+ */
 export interface AdapterSet {
   stt: STTAdapter;
-  llm: LLMAdapter;
   tts: TTSAdapter;
   providers: { stt: string; llm: string; tts: string };
 }

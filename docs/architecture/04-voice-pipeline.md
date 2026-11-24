@@ -61,16 +61,15 @@ The effective branch menu (org catalog ⨝ branch overrides, only in-stock items
 
 | Tool | Maps to | Effect |
 |---|---|---|
-| `search_menu(query, filters)` | `GET /internal/menu/search` | Returns ranked items → drives UI-09 highlight |
-| `add_item(itemId, qty, modifiers?, notes?)` | `POST /internal/cart/items` | Emits `cart.item_added`; UI-10 updates |
-| `remove_item(lineId)` | `DELETE /internal/cart/items/:lineId` | |
-| `set_modifier(lineId, modifiers)` | `PATCH /internal/cart/items/:lineId` | Two-way sync with UI-12 cards |
-| `set_allergy_filter(allergens[])` | `POST /internal/cart/filters` | Stamped on order → kitchen callout (UI-23) |
-| `get_cart()` | `GET /internal/cart` | Ground truth for "what did I order?" |
-| `check_availability(itemId)` | `GET /internal/menu/items/:id` | Handles mid-order sellouts (UI-18) |
-| `suggest_items(kind: popular/pairing)` | `GET /internal/menu/suggestions` | Quick-reply chips (UI-11) |
-| `request_human(reason)` | `POST /internal/human-help` | Notifies floor staff (CUS-09) |
-| `checkout()` | `POST /internal/cart/checkout` | Hands off to payment screen (SCR-06) |
+| `browseOrHighlightMenu(query?, filters?)` | `GET /internal/menu/search` | Returns ranked items + `highlight_ids` → drives UI-09 highlight |
+| `upsertCartItem(itemId, qty, modifiers?, notes?)` | `POST /internal/cart/items` | Updates the server cart; UI-10 updates |
+| `removeCartItem(lineId)` | `DELETE /internal/cart/items/:lineId` | |
+| `setDietaryAllergies(allergens[])` | `POST /internal/cart/filters` | Stamped on order → kitchen callout (UI-23) |
+| `getCart()` | `GET /internal/cart` | Ground truth for "what did I order?" |
+| `checkAvailability(itemId)` | `GET /internal/menu/items/:id` | Handles mid-order sellouts (UI-18) |
+| `suggestItems(kind: popular)` | `GET /internal/menu/suggestions` | Quick-reply chips (UI-11) |
+| `escalateToHuman(reason)` | `POST /internal/human-help` | Notifies floor staff (CUS-09) |
+| `submitOrderToKitchen()` | `POST /internal/cart/checkout` | Server recomputes totals and hands to KDS/payment (SCR-06) |
 
 Cart lives server-side (Redis hash `cart:{sessionId}`, persisted to `orders` on checkout) — never in the LLM's memory. The model reads state via `get_cart`, which eliminates drift between what the guest heard and what the kitchen will cook.
 
@@ -93,7 +92,7 @@ Cart lives server-side (Redis hash `cart:{sessionId}`, persisted to `orders` on 
 
 ## 5. Provider abstraction (ADR-005)
 
-`STTAdapter` / `TTSAdapter` / `LLMAdapter` interfaces; ship adapters for Deepgram (STT), ElevenLabs (TTS), OpenAI-compatible (LLM). Self-host fallbacks: faster-whisper (STT), Piper (TTS), local vLLM model — for the on-prem, data-ownership deployment (TEC-02) where no audio may leave the building. Choice is per-branch config (`branches.voice_config JSONB`), also holding persona name/avatar (UI-01) and greeting script.
+`STTAdapter` / `TTSAdapter` interfaces; ship adapters for Deepgram (STT), ElevenLabs (TTS), OpenAI-compatible (LLM). Self-host fallbacks: faster-whisper (STT), Piper (TTS), local vLLM model — for the on-prem, data-ownership deployment (TEC-02) where no audio may leave the building. The LLM is now a Vercel AI SDK model created in `@rms/ai` from the same `branches.voice_config` provider id; the gateway still has no DB access (ADR-012). `voice_config` also holds persona name/avatar (UI-01) and greeting script.
 
 ## 6. Session capture & analytics (MGT-18, UI-36)
 
@@ -125,6 +124,7 @@ Binary messages are PCM16 16 kHz mono; JSON frames are validated by
 | | `cart.delta` | Server-side cart snapshot after every tool mutation. |
 | | `order.created` | Voice checkout succeeded: order id, number and total (client navigates to status/payment). |
 | | `menu.item_sold_out` | Live 86 pushed from the `rms:events` consumer group. |
+| | `menu.highlight` | UI-09: scroll/highlight the items the agent is discussing. |
 | | `tts.audio` | Base64 PCM chunk; `final: true` closes the utterance. |
 | | `handoff` / `error` | Human handoff or a retryable turn/STT error. |
 

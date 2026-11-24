@@ -1,5 +1,14 @@
 import type { Logger } from 'pino';
+import type { LanguageModel } from 'ai';
+import {
+  SentenceChunker,
+  startAgentTurn,
+  type AgentMenuSnapshot,
+  type AgentToolPort,
+} from '@rms/ai';
 import type {
+  Cart,
+  CartCheckoutResponse,
   VoiceFsmState,
   VoiceServerFrame,
   VoiceSessionBootstrapResponse,
@@ -10,34 +19,42 @@ import {
   VOICE_TURN_TIMEOUT_MS,
   voiceToolNameSchema,
 } from '@rms/shared-types';
-import type { AdapterSet, LlmMessage } from '../adapters/types.js';
+import type { AdapterSet } from '../adapters/types.js';
 import type { SessionReporter } from '../analytics/session-reporter.js';
 import type { VoiceFsm } from '../fsm/session-fsm.js';
 import type { Metrics } from '../core/metrics.js';
-import type { InternalClient } from '../internal/client.js';
-import { compileMenuContext, type CompiledMenuContext } from './menu-context.js';
-import { VOICE_TOOLS, VoiceToolRouter } from './tools.js';
 
 export interface OrchestratorDeps {
-  client: InternalClient;
+  port: AgentToolPort;
   fsm: VoiceFsm;
   adapters: AdapterSet;
   session: VoiceSessionBootstrapResponse;
-  branchName: string;
-  menu: CompiledMenuContext;
+  snapshot: AgentMenuSnapshot;
+  model: LanguageModel;
   reporter: SessionReporter;
   send: (frame: VoiceServerFrame) => void;
   logger: Logger;
   metrics: Metrics;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isCart(value: unknown): value is Cart {
+  return isRecord(value) && Array.isArray(value.items) && isRecord(value.totals);
+}
+
+function isCheckout(value: unknown): value is CartCheckoutResponse {
+  return isRecord(value) && isRecord(value.order) && typeof value.order.id === 'string';
+}
+
 /**
- * Turn orchestrator (docs/architecture/04 §3). The LLM only chooses tools; the
- * server owns the cart, IDs, prices and the 4-call/12-second guardrails.
+ * Turn orchestrator. The AI SDK chooses tools; the server owns the cart, IDs,
+ * prices and the 4-step/12-second guardrails (ADR-012).
  */
 export class VoiceOrchestrator {
-  private history: LlmMessage[] = [];
-  private toolRouter: VoiceToolRouter;
+  private history: Array<{ role: 'user' | 'assistant'; content: string }> = [];
   private busy = false;
   private abort: AbortController | null = null;
   private orderPlaced = false;
@@ -46,49 +63,14 @@ export class VoiceOrchestrator {
   private confidenceSum = 0;
   private confidenceCount = 0;
   private totalLatencyMs = 0;
-  private currentMenu: CompiledMenuContext;
+  private snapshot: AgentMenuSnapshot;
 
   constructor(private readonly deps: OrchestratorDeps) {
-    this.currentMenu = deps.menu;
-    this.toolRouter = new VoiceToolRouter(deps.client, deps.session.guest_session_id, {
-      onCart: async (cart) => {
-        this.deps.send({ type: 'cart.delta', cart });
-        const first = cart.items[0];
-        if (first && (await this.deps.fsm.claimCartFirstItem())) {
-          await this.deps.reporter.event({
-            type: 'voice.cart_first_item',
-            menu_item_id: first.menu_item_id,
-          });
-        }
-      },
-      onOrder: async (order) => {
-        this.orderPlaced = true;
-        this.deps.send({
-          type: 'order.created',
-          order: { id: order.id, order_no: order.order_no, total: order.total },
-        });
-        this.deps.logger.info({ orderId: order.id, orderNo: order.order_no }, 'voice order placed');
-      },
-      onHandoff: async (reason) => {
-        if (this.handedOff) return;
-        this.handedOff = true;
-        await this.deps.fsm.transition('handoff').catch(() => undefined);
-        this.deps.send({ type: 'handoff', reason });
-        await this.deps.reporter.event({ type: 'voice.handoff', reason });
-      },
-      onCheckoutIntent: async (cartTotal) => {
-        if (this.checkoutIntentReported) return;
-        this.checkoutIntentReported = true;
-        await this.deps.reporter.event({
-          type: 'voice.checkout_intended',
-          cart_total: cartTotal,
-        });
-      },
-    });
+    this.snapshot = deps.snapshot;
   }
 
-  updateMenu(menu: CompiledMenuContext): void {
-    this.currentMenu = menu;
+  updateSnapshot(snapshot: AgentMenuSnapshot): void {
+    this.snapshot = snapshot;
   }
 
   get sttConfidenceAverage(): number | null {
@@ -130,6 +112,7 @@ export class VoiceOrchestrator {
 
     const toolCalls: VoiceToolCallRecord[] = [];
     let firstAudioAt: number | null = null;
+    let finalText = '';
 
     try {
       const snapshot = await this.deps.fsm.snapshot();
@@ -142,82 +125,80 @@ export class VoiceOrchestrator {
       await this.deps.fsm.transition('thinking');
       this.sendState('thinking');
 
-      const messages: LlmMessage[] = [
-        {
-          role: 'system',
-          content: compileMenuContext(this.currentMenu.items, {
-            locale: this.deps.session.locale,
-            persona: this.deps.session.persona,
-            branchName: this.deps.branchName,
-          }).prompt,
+      const { result } = startAgentTurn({
+        model: this.deps.model,
+        snapshot: this.snapshot,
+        messages: [...this.history, { role: 'user', content: userText }],
+        port: this.deps.port,
+        abortSignal: this.abort.signal,
+        onStepEnd: (step) => {
+          this.deps.metrics.observe('rms_agent_step_seconds', step.performance.stepTimeMs / 1_000);
         },
-        ...this.history.slice(-8),
-        { role: 'user', content: userText },
-      ];
+      });
 
-      let finalText = '';
-      let callCount = 0;
-      for (let round = 0; round < 2; round += 1) {
-        const result = await this.deps.adapters.llm.complete({
-          messages,
-          tools: VOICE_TOOLS,
-          signal: this.abort.signal,
-        });
-        if (result.toolCalls.length === 0) {
-          finalText = result.text.trim();
-          break;
+      const chunker = new SentenceChunker();
+      const byCallId = new Map<string, VoiceToolCallRecord>();
+
+      for await (const part of result.stream) {
+        if (part.type === 'text-delta') {
+          finalText += part.text;
+          for (const sentence of chunker.push(part.text)) {
+            if (firstAudioAt === null) {
+              await this.deps.fsm.transition('speaking');
+              this.sendState('speaking');
+              firstAudioAt = performance.now();
+            }
+            await this.speak(sentence);
+          }
+          continue;
         }
-
-        messages.push({
-          role: 'assistant',
-          content: result.text,
-          toolCalls: result.toolCalls,
-        });
-
-        for (const call of result.toolCalls) {
-          if (callCount >= VOICE_MAX_TOOL_CALLS_PER_TURN) break;
-          callCount += 1;
-          const name = voiceToolNameSchema.safeParse(call.name);
-          const outcome = name.success
-            ? await this.toolRouter.execute(name.data, call.arguments)
-            : { ok: false, result: { error: `unknown_tool:${call.name}` } };
-          toolCalls.push({
-            name: name.success ? name.data : 'get_cart',
-            arguments:
-              typeof call.arguments === 'object' && call.arguments !== null
-                ? (call.arguments as Record<string, unknown>)
-                : {},
-            ...(outcome.ok
-              ? { result: outcome.result }
-              : { error: JSON.stringify(outcome.result) }),
-          });
-          messages.push({
-            role: 'tool',
-            toolCallId: call.id,
-            content: JSON.stringify(outcome.result).slice(0, 4_000),
-          });
+        if (part.type === 'tool-call') {
+          this.sendState('toolcall');
+          const name = voiceToolNameSchema.safeParse(part.toolName);
+          if (!name.success) continue;
+          const record: VoiceToolCallRecord = {
+            name: name.data,
+            arguments: isRecord(part.input) ? part.input : {},
+          };
+          byCallId.set(part.toolCallId, record);
+          if (toolCalls.length < VOICE_MAX_TOOL_CALLS_PER_TURN) toolCalls.push(record);
+          continue;
         }
-        if (callCount >= VOICE_MAX_TOOL_CALLS_PER_TURN) break;
+        if (part.type === 'tool-result') {
+          const record = byCallId.get(part.toolCallId);
+          if (record) record.result = part.output;
+          await this.applyToolResult(part.toolName, part.output);
+          continue;
+        }
+        if (part.type === 'tool-error') {
+          const record = byCallId.get(part.toolCallId);
+          if (record) record.error = String(part.error);
+          this.deps.metrics.inc('rms_voice_tool_errors_total', { tool: part.toolName });
+          continue;
+        }
+        if (part.type === 'error') {
+          throw part.error instanceof Error ? part.error : new Error(String(part.error));
+        }
       }
 
-      if (!finalText) {
-        const lastTool = toolCalls[toolCalls.length - 1];
-        finalText = lastTool?.error
-          ? 'Sorry, I could not do that. Could you say it another way?'
-          : 'Okay, done. Anything else?';
+      for (const sentence of chunker.flush()) {
+        if (firstAudioAt === null) {
+          await this.deps.fsm.transition('speaking');
+          this.sendState('speaking');
+          firstAudioAt = performance.now();
+        }
+        await this.speak(sentence);
       }
 
-      await this.deps.fsm.transition('speaking');
-      this.sendState('speaking');
-      const audioStart = performance.now();
-      firstAudioAt = audioStart;
-      await this.speak(finalText);
-
-      await this.deps.fsm.transition('listening');
-      this.sendState('listening');
+      if (!finalText.trim()) finalText = this.orderPlaced ? 'Order placed.' : 'Okay.';
+      if (!this.handedOff) {
+        await this.deps.fsm.transition('listening');
+        this.sendState('listening');
+      }
 
       this.history.push({ role: 'user', content: userText });
       this.history.push({ role: 'assistant', content: finalText });
+      this.history = this.history.slice(-8);
 
       const elapsed = performance.now() - started;
       this.totalLatencyMs += Math.round(elapsed);
@@ -233,8 +214,8 @@ export class VoiceOrchestrator {
         intent: toolCalls[0]?.name ?? null,
         toolCalls,
         latencyMs: {
-          llm: Math.round(audioStart - started),
-          tts: Math.round(performance.now() - audioStart),
+          llm: Math.round(firstAudioAt ? firstAudioAt - started : elapsed),
+          tts: Math.round(firstAudioAt ? elapsed - (firstAudioAt - started) : 0),
           total: Math.round(elapsed),
         },
       });
@@ -250,7 +231,6 @@ export class VoiceOrchestrator {
         );
       }
     } catch (error) {
-      // Barge-in aborts the in-flight turn deliberately; it is not a failure.
       if (this.abort?.signal.aborted) {
         await this.deps.fsm.transition('listening').catch(() => undefined);
         this.sendState('listening');
@@ -288,21 +268,81 @@ export class VoiceOrchestrator {
     }
   }
 
+  private async applyToolResult(toolName: string, output: unknown): Promise<void> {
+    if (isCart(output)) {
+      this.deps.send({ type: 'cart.delta', cart: output });
+      const first = output.items[0];
+      if (first && (await this.deps.fsm.claimCartFirstItem())) {
+        await this.deps.reporter.event({
+          type: 'voice.cart_first_item',
+          menu_item_id: first.menu_item_id,
+        });
+      }
+      return;
+    }
+    if (isCheckout(output)) {
+      this.orderPlaced = true;
+      if (!this.checkoutIntentReported) {
+        this.checkoutIntentReported = true;
+        await this.deps.reporter.event({
+          type: 'voice.checkout_intended',
+          cart_total: output.order.total,
+        });
+      }
+      this.deps.send({
+        type: 'order.created',
+        order: {
+          id: output.order.id,
+          order_no: output.order.order_no,
+          total: output.order.total,
+        },
+      });
+      return;
+    }
+    if (toolName === 'browseOrHighlightMenu' && isRecord(output)) {
+      const ids = Array.isArray(output.highlight_ids)
+        ? output.highlight_ids.filter((id): id is string => typeof id === 'string')
+        : [];
+      if (ids.length > 0) this.deps.send({ type: 'menu.highlight', item_ids: ids, scroll: true });
+      return;
+    }
+    if (toolName === 'escalateToHuman') {
+      if (this.handedOff) return;
+      this.handedOff = true;
+      await this.deps.fsm.transition('handoff').catch(() => undefined);
+      this.deps.send({ type: 'handoff', reason: 'guest requested a human' });
+      await this.deps.reporter.event({ type: 'voice.handoff', reason: 'guest requested a human' });
+      return;
+    }
+    if (toolName === 'submitOrderToKitchen') {
+      if (!this.checkoutIntentReported) {
+        this.checkoutIntentReported = true;
+        await this.deps.reporter.event({ type: 'voice.checkout_intended', cart_total: '0.00' });
+      }
+    }
+  }
+
   /** UI-13: the visual allergy chips write straight to the server-side cart. */
   async setAllergens(allergens: string[]): Promise<void> {
-    await this.toolRouter.execute('set_allergy_filter', { allergens });
+    const cart = await this.deps.port.setDietaryAllergies({ allergens });
+    this.deps.send({ type: 'cart.delta', cart });
   }
 
   /** SCR-02 checkout button; deterministic, no LLM turn. */
   async checkout(): Promise<void> {
     if (this.orderPlaced) return;
-    const outcome = await this.toolRouter.execute('checkout', {});
-    if (!outcome.ok) {
-      const result = outcome.result as { error?: unknown };
+    try {
+      const order = await this.deps.port.submitOrder({ confirm: true });
+      this.orderPlaced = true;
+      this.deps.send({
+        type: 'order.created',
+        order: { id: order.order.id, order_no: order.order.order_no, total: order.order.total },
+      });
+    } catch (error) {
       this.deps.send({
         type: 'error',
         code: 'checkout_failed',
-        message: typeof result.error === 'string' ? result.error : 'Could not place the order yet.',
+        message: error instanceof Error ? error.message : 'Could not place the order yet.',
         retryable: true,
       });
     }

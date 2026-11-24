@@ -8,6 +8,7 @@ WORKDIR /repo
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc ./
 COPY packages/shared-types/package.json packages/shared-types/package.json
 COPY packages/db/package.json packages/db/package.json
+COPY packages/ai/package.json packages/ai/package.json
 COPY services/voice-gateway/package.json services/voice-gateway/package.json
 
 RUN pnpm install --frozen-lockfile
@@ -17,6 +18,7 @@ COPY packages ./packages
 COPY services/voice-gateway ./services/voice-gateway
 
 RUN pnpm --filter @rms/shared-types build \
+ && pnpm --filter @rms/ai build \
  && pnpm --filter @rms/voice-gateway build
 
 FROM node:22-alpine AS runtime

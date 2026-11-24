@@ -12,12 +12,14 @@
     "test": "vitest run --root ../.. services/voice-gateway/src"
   },
   "dependencies": {
+    "@rms/ai": "workspace:*",
     "@rms/shared-types": "workspace:*",
+    "ai": "7.0.181",
     "dotenv": "^16.6.1",
     "ioredis": "^5.4.2",
     "pino": "^9.6.0",
     "ws": "^8.18.0",
-    "zod": "^3.24.1"
+    "zod": "^3.25.76"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",

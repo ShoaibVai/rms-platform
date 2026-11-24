@@ -9,6 +9,7 @@ import {
 } from '@rms/shared-types';
 import type {
   Cart,
+  CartCheckoutResponse,
   VoiceFunnelEventRequest,
   VoiceMenuContextResponse,
   VoiceSessionBootstrapResponse,
@@ -226,7 +227,7 @@ export class InternalClient {
     guestSessionId: string;
     items: Array<{ menu_item_id: string; qty: number; modifier_ids?: string[]; notes?: string }>;
     allergyFlags: string[];
-  }): Promise<{ order: { id: string; order_no: string; total: string } }> {
+  }): Promise<CartCheckoutResponse> {
     return this.request(cartCheckoutResponseSchema, '/cart/checkout', {
       method: 'POST',
       body: {

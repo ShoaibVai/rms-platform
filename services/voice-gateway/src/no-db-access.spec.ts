@@ -17,15 +17,18 @@ function files(dir: string): string[] {
 
 /**
  * Phase 3 gate: the voice pipeline has no database access. A future import of
- * Prisma in the gateway must fail this test, not just code review (ADR-005).
+ * Prisma, Drizzle or `pg` in the gateway must fail this test, not just code
+ * review (ADR-005/ADR-012).
  */
 describe('voice-gateway has no database access', () => {
-  it('does not import Prisma or @rms/db anywhere in src', () => {
+  it('does not import an ORM, pg or DATABASE_URL anywhere in src', () => {
     const offenders = files(root)
       .filter((file) => file.endsWith('.ts') && !file.endsWith('no-db-access.spec.ts'))
       .filter((file) => {
         const content = readFileSync(file, 'utf8');
-        return /@rms\/db|@prisma\/client|PrismaClient|DATABASE_URL/.test(content);
+        return /@rms\/db|@prisma\/client|PrismaClient|drizzle-orm|from ['"]pg['"]|DATABASE_URL/.test(
+          content,
+        );
       });
     expect(offenders).toEqual([]);
   });
@@ -42,5 +45,7 @@ describe('voice-gateway has no database access', () => {
     expect(names).not.toContain('@rms/db');
     expect(names).not.toContain('@prisma/client');
     expect(names).not.toContain('prisma');
+    expect(names).not.toContain('drizzle-orm');
+    expect(names).not.toContain('pg');
   });
 });

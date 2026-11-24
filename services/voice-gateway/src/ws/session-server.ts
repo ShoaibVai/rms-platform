@@ -16,7 +16,8 @@ import type { AdapterSet } from '../adapters/types.js';
 import { VoiceFsm } from '../fsm/session-fsm.js';
 import { InternalApiError, type InternalClient } from '../internal/client.js';
 import { SessionReporter } from '../analytics/session-reporter.js';
-import { compileMenuContext } from '../agent/menu-context.js';
+import { createBranchModel, snapshotFromVoiceMenu } from '@rms/ai';
+import { HttpAgentToolPort } from '../agent/http-port.js';
 import { VoiceOrchestrator } from '../agent/orchestrator.js';
 
 interface Runtime {
@@ -124,11 +125,14 @@ export class VoiceWsServer {
   }
 
   private refreshMenu(runtime: Runtime): void {
-    runtime.orchestrator.updateMenu(
-      compileMenuContext(runtime.menuItems, {
+    runtime.orchestrator.updateSnapshot(
+      snapshotFromVoiceMenu({
+        branchId: runtime.session.branch_id,
+        branchName: runtime.session.branch_name,
         locale: runtime.session.locale,
         persona: runtime.session.persona,
-        branchName: runtime.session.branch_name,
+        menuVersion: runtime.session.menu_version,
+        items: runtime.menuItems,
       }),
     );
   }
@@ -153,16 +157,24 @@ export class VoiceWsServer {
     try {
       const session = await this.client.bootstrap(token, locale);
       const menu = await this.client.menuContext(session.session_id);
-      const adapters = createAdapters(
-        this.env,
-        session.providers,
-        menu.items.map((item) => ({
-          id: item.id,
-          name: item.name,
-          requiredModifierCount: item.required_modifier_count,
-        })),
-        session.locale,
-      );
+      const snapshot = snapshotFromVoiceMenu({
+        branchId: session.branch_id,
+        branchName: session.branch_name,
+        locale: session.locale,
+        persona: session.persona,
+        menuVersion: session.menu_version,
+        items: menu.items,
+      });
+      const adapters = createAdapters(this.env, session.providers);
+      const model = createBranchModel({
+        provider: session.providers.llm ?? this.env.LLM_PROVIDER,
+        baseUrl: this.env.LLM_BASE_URL,
+        apiKey: this.env.LLM_API_KEY,
+        modelId: this.env.LLM_MODEL,
+        menuItems: snapshot.items,
+        locale: session.locale,
+      });
+      const port = new HttpAgentToolPort(this.client, session.guest_session_id, snapshot.items);
       const fsm = new VoiceFsm(this.redis, session.session_id);
       await fsm.create({
         locale: session.locale,
@@ -192,16 +204,12 @@ export class VoiceWsServer {
 
       const reporter = new SessionReporter(this.client, session, this.logger);
       const orchestrator = new VoiceOrchestrator({
-        client: this.client,
+        port,
         fsm,
         adapters,
         session,
-        branchName: session.branch_name,
-        menu: compileMenuContext(menu.items, {
-          locale: session.locale,
-          persona: session.persona,
-          branchName: session.branch_name,
-        }),
+        snapshot,
+        model,
         reporter,
         send: (frame) => send(ws, frame),
         logger: this.logger,

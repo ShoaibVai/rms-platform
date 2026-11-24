@@ -27,16 +27,23 @@ export const voiceFsmStateSchema = z.enum(VOICE_FSM_STATES);
 export type VoiceFsmState = z.infer<typeof voiceFsmStateSchema>;
 
 export const VOICE_TOOL_NAMES = [
+  // Legacy names remain accepted for recorded turns and older clients.
   'search_menu',
   'add_item',
   'remove_item',
   'set_modifier',
   'set_allergy_filter',
-  'get_cart',
-  'check_availability',
-  'suggest_items',
-  'request_human',
   'checkout',
+  // Shared AI brain (ADR-012).
+  'browseOrHighlightMenu',
+  'upsertCartItem',
+  'removeCartItem',
+  'setDietaryAllergies',
+  'submitOrderToKitchen',
+  'escalateToHuman',
+  'getCart',
+  'checkAvailability',
+  'suggestItems',
 ] as const;
 export const voiceToolNameSchema = z.enum(VOICE_TOOL_NAMES);
 export type VoiceToolName = z.infer<typeof voiceToolNameSchema>;
@@ -142,6 +149,12 @@ export const voiceServerFrameSchema = z.discriminatedUnion('type', [
     menu_item_id: uuidSchema,
     name: z.string(),
     suggestions: z.array(uuidSchema),
+  }),
+  /** UI-09: explicit scroll/highlight driven by browseOrHighlightMenu. */
+  z.object({
+    type: z.literal('menu.highlight'),
+    item_ids: z.array(uuidSchema).max(40),
+    scroll: z.boolean().default(true),
   }),
   z.object({
     type: z.literal('tts.audio'),

@@ -23,6 +23,8 @@
       "@rms/shared-types/*": ["packages/shared-types/src/*"],
       "@rms/db": ["packages/db/src/index.ts"],
       "@rms/db/*": ["packages/db/src/*"],
+      "@rms/ai": ["packages/ai/src/index.ts"],
+      "@rms/ai/*": ["packages/ai/src/*"],
       "@rms/ui-kit": ["packages/ui-kit/src/index.ts"],
       "@rms/ui-kit/*": ["packages/ui-kit/src/*"]
     }
