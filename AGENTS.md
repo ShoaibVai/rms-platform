@@ -468,10 +468,12 @@ gateway adapters remain disabled stubs.
 progress: Hono owns every route — health, QR/guest menu, staff auth/RBAC,
 ordering, payments, KDS, floor, the internal cart/voice bridge, the admin
 modules (tenancy, menu/QR sheet, inventory, recipes, procurement, CRM,
-reservations, reports, reviews, settings/RBAC, staffing) and payment webhooks
-(`services/api/src/hono/*`, `dist/hono/main.js`) with live integration coverage.
-Socket.IO, idempotency middleware and the Prisma→Drizzle service swap remain;
-`dist/main.js` is still the Nest entrypoint. Stage 5 (PWA alignment) is not started.
+reservations, reports, reviews, settings/RBAC, staffing), payment webhooks and
+the four Socket.IO namespaces with offline replay (`services/api/src/hono/*`,
+`dist/hono/main.js`). Idempotency is mounted per surface. Remaining: the full
+`AppType`/`hc` client and the Prisma→Drizzle service swap; `dist/main.js` is
+still the Nest entrypoint and owns live fan-out (`HONO_SOCKET_EMITTER=false`).
+Stage 5 (PWA alignment) is not started.
 
 ---
 

@@ -5,6 +5,8 @@ import { once } from 'node:events';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { io as ioClient } from 'socket.io-client';
+import type { Socket } from 'socket.io-client';
 
 /**
  * Stage 4 slice: Hono owns health, QR bootstrap and the guest menu read path.
@@ -29,6 +31,33 @@ async function waitForHealth(timeoutMs = 30_000): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
   throw new Error('hono api slice did not become healthy');
+}
+
+/**
+ * Opens a namespace and reports whether the server kept the connection. The
+ * gateways authenticate inside the connection handler, so a rejected handshake
+ * shows up as a disconnect shortly after `connect`.
+ */
+async function socketStaysConnected(
+  namespace: string,
+  auth: Record<string, unknown>,
+): Promise<boolean> {
+  const socket: Socket = ioClient(`${BASE}${namespace}`, {
+    auth,
+    transports: ['websocket'],
+    reconnection: false,
+    timeout: 5_000,
+  });
+  await new Promise<void>((resolve) => {
+    const done = (): void => resolve();
+    socket.once('connect', done);
+    socket.once('connect_error', done);
+    setTimeout(done, 2_000);
+  });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const connected = socket.connected;
+  socket.disconnect();
+  return connected;
 }
 
 async function api<T>(
@@ -343,5 +372,64 @@ describe.skipIf(!enabled)('Hono guest read slice', () => {
     });
     expect(voice.status).toBe(201);
     expect(voice.body.session_id).toBeTruthy();
+  });
+
+  it('replays the stored response for a repeated Idempotency-Key', async () => {
+    const session = await api<{ session_token: string }>('/g/session', {
+      method: 'POST',
+      body: { qr_token: 'qr-branch-1-t09' },
+    });
+    const menu = await api<{ items: Array<{ id: string; slug: string }> }>('/g/menu', {
+      token: session.body.session_token,
+    });
+    const itemId =
+      menu.body.items.find((item) => item.slug === 'chicken-tikka')?.id ?? menu.body.items[0]?.id;
+    if (!itemId) throw new Error('seeded menu has no items');
+
+    const idempotencyKey = '2f4a6d1e-1a2b-4c3d-8e4f-5a6b7c8d9e0f';
+    const first = await api<{ order: { id: string } }>('/g/orders', {
+      method: 'POST',
+      token: session.body.session_token,
+      headers: { 'idempotency-key': idempotencyKey },
+      body: { items: [{ menu_item_id: itemId, qty: 1 }] },
+    });
+    expect(first.status).toBe(201);
+
+    const replay = await api<{ order: { id: string } }>('/g/orders', {
+      method: 'POST',
+      token: session.body.session_token,
+      headers: { 'idempotency-key': idempotencyKey },
+      body: { items: [{ menu_item_id: itemId, qty: 1 }] },
+    });
+    expect(replay.status).toBe(201);
+    expect(replay.headers.get('idempotent-replay')).toBe('true');
+    expect(replay.body.order.id).toBe(first.body.order.id);
+  });
+
+  it('authorizes Socket.IO namespaces by token and role', async () => {
+    const guest = await api<{ session_token: string }>('/g/session', {
+      method: 'POST',
+      body: { qr_token: 'qr-branch-1-t09' },
+    });
+    const waiter = await api<{ access_token: string }>('/s/auth/login', {
+      method: 'POST',
+      body: { email: 'waiter@demo.rms', password: 'demo1234!' },
+    });
+    const chef = await api<{ access_token: string }>('/s/auth/login', {
+      method: 'POST',
+      body: { email: 'chef@demo.rms', password: 'demo1234!' },
+    });
+    const manager = await api<{ access_token: string }>('/s/auth/login', {
+      method: 'POST',
+      body: { email: 'manager@demo.rms', password: 'demo1234!' },
+    });
+
+    expect(await socketStaysConnected('/guest', { token: guest.body.session_token })).toBe(true);
+    expect(await socketStaysConnected('/guest', { token: 'not-a-token' })).toBe(false);
+    expect(await socketStaysConnected('/staff', { token: waiter.body.access_token })).toBe(true);
+    expect(await socketStaysConnected('/kds', { token: waiter.body.access_token })).toBe(false);
+    expect(await socketStaysConnected('/kds', { token: chef.body.access_token })).toBe(true);
+    expect(await socketStaysConnected('/admin', { token: waiter.body.access_token })).toBe(false);
+    expect(await socketStaysConnected('/admin', { token: manager.body.access_token })).toBe(true);
   });
 });

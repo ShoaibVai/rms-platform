@@ -6,6 +6,7 @@ import { badRequest, forbidden, rateLimited } from '../platform/problems.js';
 import { guestAuth, requirePermission, serviceAuth, staffAuth } from './auth.js';
 import type { HonoContainer } from './container.js';
 import { requestContext } from './context.js';
+import { idempotency } from './idempotency.js';
 import { notFoundHandler, problemHandler } from './problems.js';
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -347,7 +348,7 @@ export function createHonoApp(container: HonoContainer) {
       const body = await jsonBody(c, guestSessionSchema);
       return c.json(await container.qr.mintSession(body.qr_token), 201);
     })
-    .use('/g/*', guestAuth(container))
+    .use('/g/*', guestAuth(container), idempotency(container))
     .get('/g/menu', async (c) => {
       const actor = guestActor();
       const menu = await container.menu.getMenu(actor.orgId, actor.branchId);
@@ -549,7 +550,7 @@ export function createHonoApp(container: HonoContainer) {
       const body = await jsonBody(c, refreshSchema);
       return c.json(await container.auth.refresh(body.refresh_token), 200);
     })
-    .use('/s/*', staffAuth(container))
+    .use('/s/*', staffAuth(container), idempotency(container))
     .post('/s/auth/logout', async (c) => {
       const body = await jsonBody(c, refreshSchema);
       await container.auth.logout(body.refresh_token);
@@ -852,7 +853,7 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .use('/a/*', staffAuth(container))
+    .use('/a/*', staffAuth(container), idempotency(container))
     .get(
       '/a/branches/:id/payment-methods',
       requirePermission(container, 'menu.overrides'),
@@ -1486,7 +1487,7 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .use('/i/*', serviceAuth(container))
+    .use('/i/*', serviceAuth(container), idempotency(container))
     .get('/i/cart', async (c) => {
       return c.json(await container.internalCart.getCart(uuidQuery(c, 'guest_session_id')), 200);
     })
