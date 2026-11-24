@@ -360,6 +360,9 @@ importers:
       dexie:
         specifier: ^4.0.10
         version: 4.4.7
+      hono:
+        specifier: 4.13.21
+        version: 4.13.21
       react:
         specifier: ^18.3.1
         version: 18.3.1

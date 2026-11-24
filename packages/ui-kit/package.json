@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "dexie": "^4.0.10",
+    "hono": "4.13.21",
     "socket.io-client": "^4.8.4"
   },
   "peerDependencies": {

@@ -6,7 +6,11 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "incremental": false
+    "incremental": false,
+    // The typed RPC client imports `AppType` from the Hono app, so the API's
+    // Nest-decorated services are part of this program too.
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true
   },
   "include": ["src/**/*.ts", "src/**/*.tsx"]
 }

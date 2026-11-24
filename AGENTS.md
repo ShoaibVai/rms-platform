@@ -470,10 +470,11 @@ ordering, payments, KDS, floor, the internal cart/voice bridge, the admin
 modules (tenancy, menu/QR sheet, inventory, recipes, procurement, CRM,
 reservations, reports, reviews, settings/RBAC, staffing), payment webhooks and
 the four Socket.IO namespaces with offline replay (`services/api/src/hono/*`,
-`dist/hono/main.js`). Idempotency is mounted per surface. Remaining: the full
-`AppType`/`hc` client and the Prisma→Drizzle service swap; `dist/main.js` is
-still the Nest entrypoint and owns live fan-out (`HONO_SOCKET_EMITTER=false`).
-Stage 5 (PWA alignment) is not started.
+`dist/hono/main.js`). Idempotency is mounted per surface, and `@rms/ui-kit`
+exports the `hc<AppType>` RPC client (`packages/ui-kit/src/rpc.ts`, ADR-015).
+Remaining: the Prisma→Drizzle service swap and the pending contract additions;
+`dist/main.js` is still the Nest entrypoint and owns live fan-out
+(`HONO_SOCKET_EMITTER=false`). Stage 5 (PWA alignment) is not started.
 
 ---
 

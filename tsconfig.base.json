@@ -26,7 +26,8 @@
       "@rms/ai": ["packages/ai/src/index.ts"],
       "@rms/ai/*": ["packages/ai/src/*"],
       "@rms/ui-kit": ["packages/ui-kit/src/index.ts"],
-      "@rms/ui-kit/*": ["packages/ui-kit/src/*"]
+      "@rms/ui-kit/*": ["packages/ui-kit/src/*"],
+      "@rms/api/hono": ["services/api/src/hono/app.ts"]
     }
   }
 }

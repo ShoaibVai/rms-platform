@@ -9,11 +9,16 @@
     "types": ["vite/client", "node"],
     "incremental": false,
     "baseUrl": ".",
+    // `@rms/ui-kit` re-exports the typed RPC client, whose `AppType` pulls in
+    // the API's Nest-decorated services.
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
     "paths": {
       "@rms/shared-types": ["../../packages/shared-types/src/index.ts"],
       "@rms/shared-types/*": ["../../packages/shared-types/src/*"],
       "@rms/ui-kit": ["../../packages/ui-kit/src/index.ts"],
-      "@rms/ui-kit/*": ["../../packages/ui-kit/src/*"]
+      "@rms/ui-kit/*": ["../../packages/ui-kit/src/*"],
+      "@rms/api/hono": ["../../services/api/src/hono/app.ts"]
     }
   },
   "include": ["src/**/*.ts", "src/**/*.tsx", "vite.config.ts"]
