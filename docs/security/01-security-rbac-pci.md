@@ -75,7 +75,7 @@ Enforcement layers: (1) NestJS guard on every route; (2) Postgres RLS on every t
 - **At rest**: Postgres volume + object storage encrypted (LUKS / cloud KMS); backups encrypted with separate keys.
 - **In transit**: TLS 1.3 everywhere including internal (on-prem: self-signed CA pinned on printer/LAN devices).
 - **Voice privacy**: raw audio never persisted; transcripts retained per branch policy (default 30 days) unless `consent_recording`; retention job hard-deletes expired turns.
-- **Guest rights**: `POST /a/guests/{id}/export` (GDPR-style JSON dump incl. orders, loyalty, voice transcripts) and `/delete` (soft-delete + cascade purge of PII, keep anonymized order rows for accounting) — mapped in audit log.
+- **Guest rights**: `POST /a/guests/{id}/export` (GDPR-style JSON dump incl. orders, loyalty, reservations, voice transcripts reachable via the guest's orders) and `/delete` (soft-delete + PII purge: profile fields, order line notes/allergy data, transcripts and review comments; anonymized order/payment rows and the loyalty ledger are retained, balance zeroed) — each mapped to `audit_logs` (`guest.exported`, `guest.deleted`) without copying the erased values into the log. Deleted guests disappear from the admin list/detail.
 - **Audit**: `audit_logs` is append-only (no UPDATE/DELETE grants for the app role); monthly hash-chain anchor published to object storage for tamper evidence.
 
 ## 6. Application security controls (OWASP ASVS L2)

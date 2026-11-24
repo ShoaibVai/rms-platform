@@ -230,6 +230,18 @@ export const HONO_ROUTE_POLICIES: readonly HonoRoutePolicy[] = [
     permission: 'approvals.decide',
   },
   {
+    method: 'POST',
+    path: '/a/guests/:id/export',
+    surface: 'admin',
+    permission: 'reports.view.branch',
+  },
+  {
+    method: 'POST',
+    path: '/a/guests/:id/delete',
+    surface: 'admin',
+    permission: 'approvals.decide',
+  },
+  {
     method: 'GET',
     path: '/a/branches/:id/reservations',
     surface: 'admin',

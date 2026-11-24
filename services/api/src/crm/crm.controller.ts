@@ -81,4 +81,40 @@ export class CrmController {
       reason: dto.reason,
     });
   }
+
+  /** docs/security §5: GDPR-style JSON export (profile, orders, loyalty, transcripts). */
+  @Post('guests/:id/export')
+  @RequirePermissions('reports.view.branch')
+  @HttpCode(200)
+  async exportData(
+    @Param('id', new ParseUUIDPipe()) guestId: string,
+    @CurrentActor() actor: Actor,
+  ): Promise<unknown> {
+    if (actor.kind !== 'staff') throw forbidden('Staff route');
+    return this.crm.exportData({
+      orgId: actor.orgId,
+      branchIds: actor.branchIds,
+      staffId: actor.staffId,
+      actorRole: actor.roleKeys[0],
+      guestId,
+    });
+  }
+
+  /** docs/security §5: erasure — soft-delete, purge PII, keep anonymized orders. */
+  @Post('guests/:id/delete')
+  @RequirePermissions('approvals.decide')
+  @HttpCode(200)
+  async deleteGuest(
+    @Param('id', new ParseUUIDPipe()) guestId: string,
+    @CurrentActor() actor: Actor,
+  ): Promise<unknown> {
+    if (actor.kind !== 'staff') throw forbidden('Staff route');
+    return this.crm.deleteGuest({
+      orgId: actor.orgId,
+      branchIds: actor.branchIds,
+      staffId: actor.staffId,
+      actorRole: actor.roleKeys[0],
+      guestId,
+    });
+  }
 }

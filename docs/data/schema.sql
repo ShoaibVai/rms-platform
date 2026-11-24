@@ -594,6 +594,7 @@ CREATE TABLE public.guests (
     notes text,
     consent_contact boolean DEFAULT false NOT NULL,
     created_at timestamp(6) with time zone DEFAULT now() NOT NULL,
+    deleted_at timestamp(6) with time zone,
     CONSTRAINT guests_segment_check CHECK ((segment = ANY (ARRAY['new'::text, 'regular'::text, 'lapsed'::text, 'vip'::text])))
 );
 
@@ -1934,6 +1935,13 @@ CREATE INDEX idx_guest_sessions_branch_table_status ON public.guest_sessions USI
 --
 
 CREATE UNIQUE INDEX idx_guest_sessions_token ON public.guest_sessions USING btree (token);
+
+
+--
+-- Name: idx_guests_org_deleted_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_guests_org_deleted_at ON public.guests USING btree (org_id, deleted_at);
 
 
 --

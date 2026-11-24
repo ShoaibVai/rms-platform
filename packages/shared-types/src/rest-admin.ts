@@ -411,6 +411,104 @@ export const guestListQuerySchema = paginationQuerySchema.extend({
 });
 export type GuestListQuery = z.infer<typeof guestListQuerySchema>;
 
+// ---- Guest data rights (docs/security §5, GDPR export/delete) --------------
+export const guestExportOrderLineSchema = z.object({
+  line_id: uuidSchema,
+  menu_item_id: uuidSchema,
+  name: z.string(),
+  qty: z.number().int().positive(),
+  unit_price: moneySchema,
+  status: z.string(),
+  station: z.string(),
+  notes: z.string().nullable(),
+});
+export type GuestExportOrderLine = z.infer<typeof guestExportOrderLineSchema>;
+
+export const guestExportOrderSchema = z.object({
+  id: uuidSchema,
+  order_no: z.string(),
+  branch_id: uuidSchema,
+  channel: z.enum(['qr', 'waiter', 'voice']),
+  status: z.string(),
+  currency: currencySchema,
+  subtotal: moneySchema,
+  tax: moneySchema,
+  service_charge: moneySchema,
+  discount: moneySchema,
+  total: moneySchema,
+  allergy_flags: z.array(z.string()),
+  placed_at: isoDateTimeSchema.nullable(),
+  closed_at: isoDateTimeSchema.nullable(),
+  items: z.array(guestExportOrderLineSchema),
+});
+export type GuestExportOrder = z.infer<typeof guestExportOrderSchema>;
+
+export const guestExportReservationSchema = z.object({
+  id: uuidSchema,
+  branch_id: uuidSchema,
+  slot: isoDateTimeSchema,
+  party_size: z.number().int().positive(),
+  status: z.string(),
+  source: z.string(),
+});
+export type GuestExportReservation = z.infer<typeof guestExportReservationSchema>;
+
+export const guestExportLoyaltySchema = z.object({
+  account: z
+    .object({
+      points: z.number().int().nonnegative(),
+      tier: z.enum(['bronze', 'silver', 'gold']),
+    })
+    .nullable(),
+  transactions: z.array(
+    z.object({
+      id: z.string(),
+      delta: z.number().int(),
+      reason: z.string(),
+      created_at: isoDateTimeSchema,
+    }),
+  ),
+});
+export type GuestExportLoyalty = z.infer<typeof guestExportLoyaltySchema>;
+
+export const guestExportVoiceTurnSchema = z.object({
+  turn_idx: z.number().int().nonnegative(),
+  role: z.enum(['guest', 'agent']),
+  text: z.string(),
+  occurred_at: isoDateTimeSchema,
+});
+export type GuestExportVoiceTurn = z.infer<typeof guestExportVoiceTurnSchema>;
+
+export const guestExportVoiceSessionSchema = z.object({
+  session_id: uuidSchema,
+  branch_id: uuidSchema,
+  locale: localeSchema,
+  started_at: isoDateTimeSchema,
+  ended_at: isoDateTimeSchema.nullable(),
+  outcome: z.string().nullable(),
+  turns: z.array(guestExportVoiceTurnSchema),
+});
+export type GuestExportVoiceSession = z.infer<typeof guestExportVoiceSessionSchema>;
+
+export const guestDataExportSchema = z.object({
+  format: z.literal('rms.guest.export.v1'),
+  generated_at: isoDateTimeSchema,
+  guest: guestProfileSchema,
+  orders: z.array(guestExportOrderSchema),
+  reservations: z.array(guestExportReservationSchema),
+  loyalty: guestExportLoyaltySchema,
+  voice_sessions: z.array(guestExportVoiceSessionSchema),
+});
+export type GuestDataExport = z.infer<typeof guestDataExportSchema>;
+
+export const guestDeleteResponseSchema = z.object({
+  guest_id: uuidSchema,
+  deleted_at: isoDateTimeSchema,
+  anonymized_orders: z.number().int().nonnegative(),
+  purged_transcripts: z.number().int().nonnegative(),
+});
+export type GuestDeleteResponse = z.infer<typeof guestDeleteResponseSchema>;
+
 export const loyaltyRuleSchema = z.object({
   id: uuidSchema,
   name: z.string(),

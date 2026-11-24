@@ -1264,6 +1264,36 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
+    .post(
+      '/a/guests/:id/export',
+      requirePermission(container, 'reports.view.branch'),
+      async (c) => {
+        const actor = staffActor();
+        return c.json(
+          await container.crm.exportData({
+            orgId: actor.orgId,
+            branchIds: actor.branchIds,
+            staffId: actor.staffId,
+            actorRole: actor.roleKeys[0],
+            guestId: uuidParam(c, 'id'),
+          }),
+          200,
+        );
+      },
+    )
+    .post('/a/guests/:id/delete', requirePermission(container, 'approvals.decide'), async (c) => {
+      const actor = staffActor();
+      return c.json(
+        await container.crm.deleteGuest({
+          orgId: actor.orgId,
+          branchIds: actor.branchIds,
+          staffId: actor.staffId,
+          actorRole: actor.roleKeys[0],
+          guestId: uuidParam(c, 'id'),
+        }),
+        200,
+      );
+    })
     .get(
       '/a/branches/:id/reservations',
       requirePermission(container, 'reports.view.branch'),

@@ -454,6 +454,7 @@ model Guest {
   lastVisitAt    DateTime? @map("last_visit_at") @db.Timestamptz(6)
   notes          String?
   consentContact Boolean   @default(false) @map("consent_contact")
+  deletedAt      DateTime? @map("deleted_at") @db.Timestamptz(6)
   createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
 
   org           Organization     @relation(fields: [orgId], references: [id], onDelete: Cascade)
@@ -464,6 +465,7 @@ model Guest {
 
   @@unique([orgId, email])
   @@unique([orgId, phone])
+  @@index([orgId, deletedAt], map: "idx_guests_org_deleted_at")
   @@map("guests")
 }
 
@@ -570,6 +572,7 @@ model OrderItem {
   station            String   @default("expo")
   notes              String?
   allergyCallout     String?  @map("allergy_callout")
+  allergenSnapshot   String[] @default([]) @map("allergen_snapshot")
   voidReason         String?  @map("void_reason")
   createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 

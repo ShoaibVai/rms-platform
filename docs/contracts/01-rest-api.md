@@ -107,9 +107,24 @@ POST /s/orders
 | Reservations (MGT-05) | `GET/POST /a/reservations`, `PATCH /a/reservations/{id}` (status transitions) |
 | Staffing (MGT-06) | `PUT /a/schedules`, `GET /a/timeclock`, `POST /a/payroll/run` (owner; integration adapter) |
 | CRM & loyalty (MGT-11/12) | `GET /a/guests?segment=vip`, `GET /a/guests/{id}` (profile drawer payload, UI-37), `POST /a/loyalty/rules` |
+| Guest data rights (docs/security §5) | `POST /a/guests/{id}/export` → `guestDataExportSchema` (profile, orders + lines, reservations, loyalty ledger, voice transcripts), `POST /a/guests/{id}/delete` → `guestDeleteResponseSchema` (soft-delete + PII purge, anonymized order rows retained). Both audited; export `reports.view.branch`, delete `approvals.decide`. |
 | Reports (MGT-09/17/18) | `GET /a/reports/sales?by=item\|hour\|branch`, `GET /a/reports/pnl?date=`, `POST /a/reports/custom` (async → job id + download URL), `GET /a/reports/voice-funnel` (UI-36), `GET /a/reports/insights` (MGT-14) |
 | Reviews (MGT-13) | `GET /a/branches/{id}/reviews`, `PATCH /a/branches/{id}/reviews/{reviewId}` (status + recovery note) |
 | Settings (SCR-17) | `GET/PUT /a/settings/{key}`, `GET/PUT /a/rbac/roles/{id}/permissions` (matrix source, UI-32), `GET /a/integrations` |
+
+### 3.1 Guest data rights (GDPR)
+
+- `POST /a/guests/{id}/export` returns the machine-readable dump defined by
+  `guestDataExportSchema`: profile, every order with immutable line snapshots,
+  reservations, the loyalty ledger, and voice transcripts reachable through the
+  guest's orders. `format` is versioned (`rms.guest.export.v1`). Read-only for the
+  guest; an `audit_logs` row (`guest.exported`) records who requested it.
+- `POST /a/guests/{id}/delete` soft-deletes the guest (`deleted_at`), nulls
+  `email`, `phone`, `full_name`, `notes`, resets contact consent, purges order
+  line notes/allergy data and voice transcripts, and detaches voice telemetry
+  from the session. Order rows, totals and payments are retained for accounting;
+  the guest row stays as a pseudonymous anchor. Audited as `guest.deleted`.
+  Deleted guests are absent from `GET /a/guests` and `GET /a/guests/{id}`.
 
 ## 4. Internal endpoints (`/i`, auth: service token, never proxied publicly)
 

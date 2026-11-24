@@ -30,12 +30,15 @@ export const guests = pgTable(
     lastVisitAt: timestamptz('last_visit_at'),
     notes: text('notes'),
     consentContact: boolean('consent_contact').notNull().default(false),
+    /** GDPR soft-delete marker: PII is purged, order rows stay attached (docs/security §5). */
+    deletedAt: timestamptz('deleted_at'),
     createdAt: timestamptz('created_at').notNull().defaultNow(),
   },
   (t) => [
     uniqueIndex('idx_guests_org_email').on(t.orgId, t.email),
     uniqueIndex('idx_guests_org_phone').on(t.orgId, t.phone),
     index('idx_guests_org_segment').on(t.orgId, t.segment),
+    index('idx_guests_org_deleted_at').on(t.orgId, t.deletedAt),
     check('guests_segment_check', sql`${t.segment} in ('new','regular','lapsed','vip')`),
   ],
 );
