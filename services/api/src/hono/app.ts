@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { TABLE_STATUSES } from '@rms/shared-types';
+import { LOCALES, PERMISSION_KEYS, PREP_STATIONS, TABLE_STATUSES } from '@rms/shared-types';
 import { currentRequestContext } from '../platform/request-context.js';
 import { badRequest, forbidden, rateLimited } from '../platform/problems.js';
 import { guestAuth, requirePermission, serviceAuth, staffAuth } from './auth.js';
@@ -114,6 +114,161 @@ const paymentMethodSchema = z.object({
 const putPaymentMethodsSchema = z.object({
   methods: z.array(paymentMethodSchema).max(10),
 });
+const branchCreateSchema = z.object({
+  code: z.string().min(1).max(40),
+  name: z.string().min(1).max(160),
+  locale: z.enum(LOCALES).optional(),
+  timezone: z.string().max(80).optional(),
+  tax_rate: z.string().regex(moneyPattern).optional(),
+  service_charge_rate: z.string().regex(moneyPattern).optional(),
+  voice_persona_name: z.string().max(80).nullable().optional(),
+  voice_persona_avatar_url: z.string().url().nullable().optional(),
+  voice_config: z.record(z.unknown()).optional(),
+  address: z.record(z.unknown()).optional(),
+});
+const branchUpdateSchema = branchCreateSchema.partial().extend({
+  is_active: z.boolean().optional(),
+});
+const qrSheetQuerySchema = z.object({
+  format: z.enum(['pdf', 'png', 'svg']).default('pdf'),
+});
+const putSettingSchema = z.object({ value: z.unknown() });
+const putRolePermissionsSchema = z.object({
+  permissions: z.array(z.enum(PERMISSION_KEYS)).min(1),
+});
+const menuItemCreateSchema = z.object({
+  category_id: z.string().uuid(),
+  slug: z.string().max(120),
+  name_i18n: z.record(z.string()),
+  description_i18n: z.record(z.string()).optional(),
+  image_url: z.string().url().nullable().optional(),
+  base_price: z.string().regex(moneyPattern),
+  dietary_tags: z.array(z.string()).optional(),
+  allergens: z.array(z.string()).optional(),
+  prep_station: z.enum(PREP_STATIONS),
+  prep_minutes: z.number().int().min(0),
+  is_active: z.boolean().optional(),
+});
+const menuItemUpdateSchema = menuItemCreateSchema.partial();
+const branchOverrideSchema = z.object({
+  price_override: z.string().regex(moneyPattern).nullable().optional(),
+  is_available: z.boolean(),
+  is_hidden: z.boolean(),
+  available_count: z.number().int().min(0).nullable().optional(),
+});
+const publishMenuSchema = z.object({ branch_id: z.string().uuid() });
+const inventoryAdjustSchema = z.object({
+  ingredient_id: z.string().uuid(),
+  delta: z.string().regex(/^-?\d+(\.\d{1,3})?$/),
+  reason: z.string().min(1).max(500),
+});
+const inventoryWasteSchema = z.object({
+  ingredient_id: z.string().uuid(),
+  qty: z.string().regex(/^\d+(\.\d{1,3})?$/),
+  reason: z.string().min(1).max(500),
+});
+const recipeItemSchema = z.object({
+  ingredient_id: z.string().uuid(),
+  qty_per_portion: z.string().regex(/^\d+(\.\d{1,4})?$/),
+});
+const putRecipeSchema = z.object({
+  yield_portions: z.number().int().min(1).optional(),
+  items: z.array(recipeItemSchema),
+});
+const purchaseOrderItemSchema = z.object({
+  ingredient_id: z.string().uuid(),
+  qty_ordered: z.string().regex(/^\d+(\.\d{1,3})?$/),
+  unit_cost: z.string().regex(/^\d+(\.\d{1,4})?$/),
+});
+const createPurchaseOrderSchema = z.object({
+  supplier_id: z.string().uuid(),
+  items: z.array(purchaseOrderItemSchema).min(1),
+});
+const receivePurchaseOrderSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        ingredient_id: z.string().uuid(),
+        qty_received: z.string().regex(/^\d+(\.\d{1,3})?$/),
+      }),
+    )
+    .min(1),
+});
+const createSupplierSchema = z.object({
+  name: z.string().min(1).max(120),
+  contact_name: z.string().max(120).optional(),
+  phone: z.string().max(40).optional(),
+});
+const guestSegmentSchema = z.enum(['new', 'regular', 'lapsed', 'vip']);
+const guestUpdateSchema = z.object({
+  notes: z.string().max(2_000).nullable().optional(),
+  segment: guestSegmentSchema.optional(),
+  consent_contact: z.boolean().optional(),
+});
+const loyaltyAdjustSchema = z.object({
+  delta: z.number().int(),
+  reason: z.string().min(1).max(300),
+});
+const reservationSourceSchema = z.enum(['qr', 'phone', 'whatsapp', 'walk_in']);
+const reservationStatusSchema = z.enum(['pending', 'confirmed', 'seated', 'no_show', 'cancelled']);
+const createReservationSchema = z.object({
+  guest_id: z.string().uuid().optional(),
+  table_id: z.string().uuid().optional(),
+  party_size: z.number().int().min(1),
+  slot: z.string().min(1),
+  source: reservationSourceSchema.optional(),
+});
+const updateReservationSchema = z.object({
+  table_id: z.string().uuid().optional(),
+  party_size: z.number().int().min(1).optional(),
+  slot: z.string().min(1).optional(),
+  status: reservationStatusSchema.optional(),
+});
+const createReviewSchema = z.object({
+  rating: z.number().int().min(1).max(5),
+  comment: z.string().max(2_000).optional(),
+});
+const reviewStatusSchema = z.enum(['new', 'replied', 'recovered', 'closed']);
+const updateReviewSchema = z.object({
+  status: reviewStatusSchema.optional(),
+  recovery_note: z.string().max(2_000).nullable().optional(),
+});
+const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+const timePattern = /^\d{2}:\d{2}$/;
+const scheduleEntrySchema = z.object({
+  staff_id: z.string().uuid(),
+  work_date: z.string().regex(datePattern),
+  start_at: z.string().regex(timePattern),
+  end_at: z.string().regex(timePattern),
+  role_id: z.string().uuid().optional(),
+});
+const putScheduleSchema = z.object({
+  from: z.string().regex(datePattern),
+  to: z.string().regex(datePattern),
+  entries: z.array(scheduleEntrySchema),
+});
+const clockSchema = z.object({ action: z.enum(['in', 'out']) });
+const floorPlanTableShapeSchema = z.enum(['square', 'round', 'rect']);
+const floorPlanSchema = z.object({
+  zones: z.array(
+    z.object({
+      id: z.string().uuid().optional(),
+      name: z.string().max(80),
+      sort: z.number().int(),
+      tables: z.array(
+        z.object({
+          id: z.string().uuid().optional(),
+          zone_id: z.string().uuid().optional(),
+          label: z.string().max(40),
+          seats: z.number().int().min(1),
+          shape: floorPlanTableShapeSchema,
+          x: z.number().int().min(0),
+          y: z.number().int().min(0),
+        }),
+      ),
+    }),
+  ),
+});
 
 function guestActor() {
   const actor = currentRequestContext()?.actor;
@@ -211,6 +366,10 @@ export function createHonoApp(container: HonoContainer) {
     .get('/g/menu/suggestions', async (c) => {
       const actor = guestActor();
       return c.json(await container.menu.getSuggestions(actor.orgId, actor.branchId), 200);
+    })
+    .get('/g/branch-info', async (c) => {
+      const actor = guestActor();
+      return c.json(await container.settings.guestInfo(actor.orgId, actor.branchId), 200);
     })
     .post('/g/orders', async (c) => {
       const actor = guestActor();
@@ -360,6 +519,21 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
+    .post('/g/orders/:id/review', async (c) => {
+      const actor = guestActor();
+      const body = await jsonBody(c, createReviewSchema);
+      return c.json(
+        await container.reviews.createGuest({
+          orgId: actor.orgId,
+          branchId: actor.branchId,
+          guestSessionId: actor.guestSessionId,
+          orderId: uuidParam(c, 'id'),
+          rating: body.rating,
+          ...(body.comment ? { comment: body.comment } : {}),
+        }),
+        201,
+      );
+    })
     .post('/s/auth/login', async (c) => {
       const body = await jsonBody(c, loginSchema);
       const ip = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown';
@@ -393,6 +567,27 @@ export function createHonoApp(container: HonoContainer) {
         },
         200,
       );
+    })
+    .post('/s/timeclock', requirePermission(container, 'orders.create'), async (c) => {
+      const actor = staffActor();
+      const body = await jsonBody(c, clockSchema);
+      const branchId = actor.branchIds[0];
+      if (!branchId) throw badRequest('No branch in token scope');
+      return c.json(
+        await container.staffing.clock({
+          orgId: actor.orgId,
+          branchId,
+          staffId: actor.staffId,
+          action: body.action,
+        }),
+        200,
+      );
+    })
+    .get('/s/timeclock', requirePermission(container, 'orders.create'), async (c) => {
+      const actor = staffActor();
+      const branchId = actor.branchIds[0];
+      if (!branchId) throw badRequest('No branch in token scope');
+      return c.json(await container.staffing.current(actor.orgId, branchId, actor.staffId), 200);
     })
     .post('/s/orders', requirePermission(container, 'orders.create'), async (c) => {
       const actor = staffActor();
@@ -687,9 +882,619 @@ export function createHonoApp(container: HonoContainer) {
         );
       },
     )
+    .put('/a/branches/:id/floor', requirePermission(container, 'floor.edit'), async (c) => {
+      const actor = staffActor();
+      const branchId = uuidParam(c, 'id');
+      if (!actor.branchIds.includes(branchId)) throw forbidden('Branch scope');
+      const body = await jsonBody(c, floorPlanSchema);
+      return c.json(
+        await container.floor.replaceFloorPlan({
+          orgId: actor.orgId,
+          branchId,
+          staffId: actor.staffId,
+          zones: body.zones,
+        }),
+        200,
+      );
+    })
+    .get('/a/branches', async (c) => {
+      const actor = staffActor();
+      return c.json(await container.tenancy.listBranches(actor.orgId), 200);
+    })
+    .post('/a/branches', requirePermission(container, 'branches.manage'), async (c) => {
+      const actor = staffActor();
+      const body = await jsonBody(c, branchCreateSchema);
+      return c.json(await container.tenancy.createBranch(actor.orgId, body, actor.staffId), 201);
+    })
+    .patch('/a/branches/:id', requirePermission(container, 'branches.manage'), async (c) => {
+      const actor = staffActor();
+      const branchId = uuidParam(c, 'id');
+      if (!actor.branchIds.includes(branchId))
+        throw forbidden('Branch is outside your token scope');
+      const body = await jsonBody(c, branchUpdateSchema);
+      return c.json(
+        await container.tenancy.updateBranch(actor.orgId, branchId, body, actor.staffId),
+        200,
+      );
+    })
+    .get('/a/branches/:id/qr-sheet', requirePermission(container, 'menu.publish'), async (c) => {
+      const actor = staffActor();
+      const branchId = uuidParam(c, 'id');
+      if (!actor.branchIds.includes(branchId))
+        throw forbidden('Branch is outside your token scope');
+      const format = qrSheetQuerySchema.parse({ format: c.req.query('format') ?? 'pdf' }).format;
+      return c.json(
+        await container.tenancy.qrSheet({
+          orgId: actor.orgId,
+          branchId,
+          format,
+          publicBaseUrl: container.config.env.PUBLIC_BASE_URL,
+        }),
+        200,
+      );
+    })
+    .get('/a/branches/:id/switch', async (c) => {
+      const actor = staffActor();
+      const branchId = uuidParam(c, 'id');
+      if (!actor.branchIds.includes(branchId))
+        throw forbidden('Branch is outside your token scope');
+      const adminRoles = ['manager', 'admin', 'owner'];
+      if (!actor.roleKeys.some((role) => adminRoles.includes(role))) {
+        throw forbidden('Admin surface requires a manager or higher role');
+      }
+      return c.json(
+        await container.auth.switchBranch(
+          actor.staffId,
+          actor.orgId,
+          actor.branchIds,
+          actor.roleKeys,
+          branchId,
+        ),
+        200,
+      );
+    })
+    .get('/a/menu/items', requirePermission(container, 'menu.publish'), async (c) => {
+      const actor = staffActor();
+      return c.json(await container.menu.listItems(actor.orgId), 200);
+    })
+    .post('/a/menu/items', requirePermission(container, 'menu.publish'), async (c) => {
+      const actor = staffActor();
+      const body = await jsonBody(c, menuItemCreateSchema);
+      return c.json(await container.menu.createItem(actor.orgId, body, actor.staffId), 201);
+    })
+    .patch('/a/menu/items/:id', requirePermission(container, 'menu.publish'), async (c) => {
+      const actor = staffActor();
+      const body = await jsonBody(c, menuItemUpdateSchema);
+      return c.json(
+        await container.menu.updateItem(uuidParam(c, 'id'), actor.orgId, body, actor.staffId),
+        200,
+      );
+    })
+    .post('/a/menu/publish', requirePermission(container, 'menu.publish'), async (c) => {
+      const actor = staffActor();
+      const body = await jsonBody(c, publishMenuSchema);
+      container.menu.assertBranchScope(body.branch_id, actor.branchIds);
+      return c.json(await container.menu.publish(body.branch_id, actor.orgId, actor.staffId), 200);
+    })
+    .put(
+      '/a/branches/:id/overrides/:itemId',
+      requirePermission(container, 'menu.overrides'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        container.menu.assertBranchScope(branchId, actor.branchIds);
+        const body = await jsonBody(c, branchOverrideSchema);
+        return c.json(
+          await container.menu.putOverride(
+            branchId,
+            uuidParam(c, 'itemId'),
+            actor.orgId,
+            body,
+            actor.staffId,
+          ),
+          200,
+        );
+      },
+    )
+    .get('/a/branches/:id/menu', requirePermission(container, 'orders.create'), async (c) => {
+      const actor = staffActor();
+      const branchId = uuidParam(c, 'id');
+      container.menu.assertBranchScope(branchId, actor.branchIds);
+      return c.json(await container.menu.getMenu(actor.orgId, branchId), 200);
+    })
+    .get(
+      '/a/branches/:id/menu/items/:itemId',
+      requirePermission(container, 'orders.create'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        container.menu.assertBranchScope(branchId, actor.branchIds);
+        return c.json(
+          await container.menu.getItem(uuidParam(c, 'itemId'), actor.orgId, branchId),
+          200,
+        );
+      },
+    )
+    .get('/a/settings', requirePermission(container, 'reports.view.branch'), async (c) => {
+      const actor = staffActor();
+      return c.json(await container.settings.listSettings(actor.orgId), 200);
+    })
+    .put('/a/settings/:key', requirePermission(container, 'rbac.manage'), async (c) => {
+      const actor = staffActor();
+      const key = c.req.param('key') ?? '';
+      if (!/^[a-z0-9_.-]{1,80}$/.test(key)) throw badRequest('Invalid setting key');
+      const body = await jsonBody(c, putSettingSchema);
+      return c.json(
+        await container.settings.putSetting({
+          orgId: actor.orgId,
+          staffId: actor.staffId,
+          key,
+          value: body.value,
+        }),
+        200,
+      );
+    })
+    .get('/a/rbac/roles', requirePermission(container, 'reports.view.branch'), async (c) => {
+      const actor = staffActor();
+      return c.json(await container.settings.rbacMatrix(actor.orgId), 200);
+    })
+    .put(
+      '/a/rbac/roles/:roleId/permissions',
+      requirePermission(container, 'rbac.manage'),
+      async (c) => {
+        const actor = staffActor();
+        const body = await jsonBody(c, putRolePermissionsSchema);
+        return c.json(
+          await container.settings.putRolePermissions({
+            orgId: actor.orgId,
+            staffId: actor.staffId,
+            roleId: uuidParam(c, 'roleId'),
+            permissions: body.permissions,
+          }),
+          200,
+        );
+      },
+    )
+    .get('/a/integrations', requirePermission(container, 'reports.view.branch'), async (c) => {
+      const actor = staffActor();
+      return c.json(
+        await container.settings.integrations(
+          actor.orgId,
+          branchFor(actor, c.req.query('branch_id')),
+        ),
+        200,
+      );
+    })
+    .get(
+      '/a/branches/:id/inventory',
+      requirePermission(container, 'reports.view.branch'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        return c.json(
+          await container.inventory.list(actor.orgId, branchId, c.req.query('low') === 'true'),
+          200,
+        );
+      },
+    )
+    .get(
+      '/a/branches/:id/inventory/movements',
+      requirePermission(container, 'reports.view.branch'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        const rawLimit = c.req.query('limit');
+        const limit = rawLimit ? Number(rawLimit) || 50 : 50;
+        return c.json(await container.inventory.movements(actor.orgId, branchId, limit), 200);
+      },
+    )
+    .post(
+      '/a/branches/:id/inventory/adjust',
+      requirePermission(container, 'inventory.adjust'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        const body = await jsonBody(c, inventoryAdjustSchema);
+        return c.json(
+          await container.inventory.adjust({
+            orgId: actor.orgId,
+            branchId,
+            staffId: actor.staffId,
+            dto: body,
+          }),
+          200,
+        );
+      },
+    )
+    .post(
+      '/a/branches/:id/inventory/waste',
+      requirePermission(container, 'inventory.waste'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        const body = await jsonBody(c, inventoryWasteSchema);
+        return c.json(
+          await container.inventory.waste({
+            orgId: actor.orgId,
+            branchId,
+            staffId: actor.staffId,
+            dto: body,
+          }),
+          200,
+        );
+      },
+    )
+    .get('/a/recipes', requirePermission(container, 'menu.publish'), async (c) => {
+      const actor = staffActor();
+      return c.json(await container.recipes.list(actor.orgId), 200);
+    })
+    .get('/a/recipes/ingredients', requirePermission(container, 'menu.publish'), async (c) => {
+      const actor = staffActor();
+      return c.json(await container.recipes.ingredients(actor.orgId), 200);
+    })
+    .put('/a/recipes/:itemId', requirePermission(container, 'menu.publish'), async (c) => {
+      const actor = staffActor();
+      const body = await jsonBody(c, putRecipeSchema);
+      return c.json(
+        await container.recipes.put({
+          orgId: actor.orgId,
+          staffId: actor.staffId,
+          menuItemId: uuidParam(c, 'itemId'),
+          dto: body,
+        }),
+        200,
+      );
+    })
+    .get('/a/suppliers', requirePermission(container, 'reports.view.branch'), async (c) => {
+      const actor = staffActor();
+      return c.json(await container.procurement.suppliers(actor.orgId), 200);
+    })
+    .post('/a/suppliers', requirePermission(container, 'inventory.adjust'), async (c) => {
+      const actor = staffActor();
+      const body = await jsonBody(c, createSupplierSchema);
+      return c.json(
+        await container.procurement.createSupplier({
+          orgId: actor.orgId,
+          staffId: actor.staffId,
+          dto: body,
+        }),
+        201,
+      );
+    })
+    .get(
+      '/a/branches/:id/purchase-orders',
+      requirePermission(container, 'reports.view.branch'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        return c.json(await container.procurement.listPurchaseOrders(actor.orgId, branchId), 200);
+      },
+    )
+    .post(
+      '/a/branches/:id/purchase-orders',
+      requirePermission(container, 'inventory.adjust'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        const body = await jsonBody(c, createPurchaseOrderSchema);
+        return c.json(
+          await container.procurement.createPurchaseOrder({
+            orgId: actor.orgId,
+            branchId,
+            staffId: actor.staffId,
+            dto: body,
+          }),
+          201,
+        );
+      },
+    )
+    .post(
+      '/a/branches/:id/purchase-orders/:poId/receive',
+      requirePermission(container, 'inventory.adjust'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        const body = await jsonBody(c, receivePurchaseOrderSchema);
+        return c.json(
+          await container.procurement.receivePurchaseOrder({
+            orgId: actor.orgId,
+            branchId,
+            staffId: actor.staffId,
+            poId: uuidParam(c, 'poId'),
+            dto: body,
+          }),
+          200,
+        );
+      },
+    )
+    .get('/a/guests', requirePermission(container, 'reports.view.branch'), async (c) => {
+      const actor = staffActor();
+      const rawLimit = c.req.query('limit');
+      return c.json(
+        await container.crm.list(
+          actor.orgId,
+          c.req.query('segment') || undefined,
+          rawLimit ? Number(rawLimit) || 50 : 50,
+          c.req.query('cursor') || undefined,
+        ),
+        200,
+      );
+    })
+    .get('/a/guests/:id', requirePermission(container, 'reports.view.branch'), async (c) => {
+      const actor = staffActor();
+      return c.json(await container.crm.detail(actor.orgId, uuidParam(c, 'id')), 200);
+    })
+    .patch('/a/guests/:id', requirePermission(container, 'approvals.decide'), async (c) => {
+      const actor = staffActor();
+      const body = await jsonBody(c, guestUpdateSchema);
+      return c.json(
+        await container.crm.update({
+          orgId: actor.orgId,
+          staffId: actor.staffId,
+          guestId: uuidParam(c, 'id'),
+          ...(body.notes !== undefined ? { notes: body.notes } : {}),
+          ...(body.segment ? { segment: body.segment } : {}),
+          ...(body.consent_contact !== undefined ? { consent_contact: body.consent_contact } : {}),
+        }),
+        200,
+      );
+    })
+    .post('/a/guests/:id/loyalty', requirePermission(container, 'approvals.decide'), async (c) => {
+      const actor = staffActor();
+      const body = await jsonBody(c, loyaltyAdjustSchema);
+      return c.json(
+        await container.crm.adjustPoints({
+          orgId: actor.orgId,
+          staffId: actor.staffId,
+          guestId: uuidParam(c, 'id'),
+          delta: body.delta,
+          reason: body.reason,
+        }),
+        200,
+      );
+    })
+    .get(
+      '/a/branches/:id/reservations',
+      requirePermission(container, 'reports.view.branch'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        return c.json(
+          await container.reservations.list(actor.orgId, branchId, c.req.query('date')),
+          200,
+        );
+      },
+    )
+    .post(
+      '/a/branches/:id/reservations',
+      requirePermission(container, 'reservations.edit'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        const body = await jsonBody(c, createReservationSchema);
+        return c.json(
+          await container.reservations.create({
+            orgId: actor.orgId,
+            branchId,
+            staffId: actor.staffId,
+            dto: body,
+          }),
+          201,
+        );
+      },
+    )
+    .patch(
+      '/a/branches/:id/reservations/:reservationId',
+      requirePermission(container, 'reservations.edit'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        const body = await jsonBody(c, updateReservationSchema);
+        return c.json(
+          await container.reservations.update({
+            orgId: actor.orgId,
+            branchId,
+            staffId: actor.staffId,
+            reservationId: uuidParam(c, 'reservationId'),
+            dto: body,
+          }),
+          200,
+        );
+      },
+    )
+    .get(
+      '/a/branches/:id/reports/sales',
+      requirePermission(container, 'reports.view.branch'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        const by = c.req.query('by');
+        const group = by === 'hour' || by === 'station' ? by : 'item';
+        return c.json(
+          await container.reports.sales(actor.orgId, branchId, group, c.req.query('date')),
+          200,
+        );
+      },
+    )
+    .get(
+      '/a/branches/:id/reports/voice-funnel',
+      requirePermission(container, 'reports.view.branch'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        return c.json(
+          await container.reports.voiceFunnel(actor.orgId, branchId, c.req.query('date')),
+          200,
+        );
+      },
+    )
+    .get(
+      '/a/branches/:id/reports/insights',
+      requirePermission(container, 'reports.view.branch'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        return c.json(
+          await container.reports.insights(actor.orgId, branchId, c.req.query('date')),
+          200,
+        );
+      },
+    )
+    .get(
+      '/a/branches/:id/reviews',
+      requirePermission(container, 'reports.view.branch'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        return c.json(
+          await container.reviews.list(actor.orgId, branchId, c.req.query('status')),
+          200,
+        );
+      },
+    )
+    .patch(
+      '/a/branches/:id/reviews/:reviewId',
+      requirePermission(container, 'approvals.decide'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        const body = await jsonBody(c, updateReviewSchema);
+        return c.json(
+          await container.reviews.update({
+            orgId: actor.orgId,
+            branchId,
+            staffId: actor.staffId,
+            reviewId: uuidParam(c, 'reviewId'),
+            ...(body.status ? { status: body.status } : {}),
+            ...(body.recovery_note !== undefined ? { recovery_note: body.recovery_note } : {}),
+          }),
+          200,
+        );
+      },
+    )
+    .get('/a/staff', requirePermission(container, 'reports.view.branch'), async (c) => {
+      const actor = staffActor();
+      return c.json(await container.staffing.staff(actor.orgId), 200);
+    })
+    .get(
+      '/a/branches/:id/schedule',
+      requirePermission(container, 'reports.view.branch'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        return c.json(
+          await container.staffing.schedule(
+            actor.orgId,
+            branchId,
+            c.req.query('from'),
+            c.req.query('to'),
+          ),
+          200,
+        );
+      },
+    )
+    .put('/a/branches/:id/schedule', requirePermission(container, 'floor.edit'), async (c) => {
+      const actor = staffActor();
+      const branchId = uuidParam(c, 'id');
+      if (!actor.branchIds.includes(branchId))
+        throw forbidden('Branch is outside your token scope');
+      const body = await jsonBody(c, putScheduleSchema);
+      return c.json(
+        await container.staffing.putSchedule({
+          orgId: actor.orgId,
+          branchId,
+          staffId: actor.staffId,
+          dto: body,
+        }),
+        200,
+      );
+    })
+    .get(
+      '/a/branches/:id/timeclock',
+      requirePermission(container, 'reports.view.branch'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        return c.json(
+          await container.staffing.timeclock(actor.orgId, branchId, c.req.query('date')),
+          200,
+        );
+      },
+    )
+    .get(
+      '/a/branches/:id/payroll/preview',
+      requirePermission(container, 'payroll.run'),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        const from = c.req.query('from');
+        const to = c.req.query('to');
+        if (!from || !to) throw badRequest('from and to are required');
+        return c.json(
+          await container.staffing.payrollPreview(actor.orgId, branchId, from, to),
+          200,
+        );
+      },
+    )
+    .post('/webhooks/payments/stripe', async (c) => {
+      const raw = Buffer.from(await c.req.text(), 'utf8');
+      return c.json(
+        await container.payments.handleStripe(raw, c.req.header('stripe-signature')),
+        200,
+      );
+    })
+    .post('/webhooks/payments/razorpay', async (c) => {
+      const raw = Buffer.from(await c.req.text(), 'utf8');
+      return c.json(
+        await container.payments.handleRazorpay(raw, c.req.header('x-razorpay-signature')),
+        200,
+      );
+    })
     .use('/i/*', serviceAuth(container))
     .get('/i/cart', async (c) => {
       return c.json(await container.internalCart.getCart(uuidQuery(c, 'guest_session_id')), 200);
+    })
+    .get('/i/cart/session', async (c) => {
+      return c.json(
+        await container.internalCart.resolveSession(uuidQuery(c, 'guest_session_id')),
+        200,
+      );
     })
     .post('/i/cart/items', async (c) => {
       const body = await jsonBody(c, cartAddSchema);

@@ -465,10 +465,13 @@ reviews, settings/RBAC, staffing, merchant payment QR). Merchant QR settlement i
 gateway adapters remain disabled stubs.
 
 **Migration status (ADR-010…015):** Stages 0–3 are green. Stage 4 is in
-progress: Hono owns health, QR/guest menu, staff auth/RBAC, ordering, payments,
-KDS, floor and the internal cart/voice bridge (`services/api/src/hono/*`,
-`dist/hono/main.js`) with live integration coverage. Admin/webhooks and Socket.IO
-remain on Nest until ported. Stage 5 (PWA alignment) is not started.
+progress: Hono owns every route — health, QR/guest menu, staff auth/RBAC,
+ordering, payments, KDS, floor, the internal cart/voice bridge, the admin
+modules (tenancy, menu/QR sheet, inventory, recipes, procurement, CRM,
+reservations, reports, reviews, settings/RBAC, staffing) and payment webhooks
+(`services/api/src/hono/*`, `dist/hono/main.js`) with live integration coverage.
+Socket.IO, idempotency middleware and the Prisma→Drizzle service swap remain;
+`dist/main.js` is still the Nest entrypoint. Stage 5 (PWA alignment) is not started.
 
 ---
 

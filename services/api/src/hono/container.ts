@@ -18,6 +18,16 @@ import { InternalCartService } from '../internal/internal-cart.service.js';
 import { VoiceService } from '../voice/voice.service.js';
 import { OrderingService } from '../ordering/ordering.service.js';
 import { PaymentsService } from '../payments/payments.service.js';
+import { TenancyService } from '../tenancy/tenancy.service.js';
+import { SettingsService } from '../settings/settings.service.js';
+import { InventoryService } from '../inventory/inventory.service.js';
+import { RecipesService } from '../recipes/recipes.service.js';
+import { ProcurementService } from '../procurement/procurement.service.js';
+import { CrmService } from '../crm/crm.service.js';
+import { ReservationsService } from '../reservations/reservations.service.js';
+import { ReportsService } from '../reports/reports.service.js';
+import { ReviewsService } from '../reviews/reviews.service.js';
+import { StaffingService } from '../staffing/staffing.service.js';
 import { AppModule } from '../app.module.js';
 
 export interface HonoContainer {
@@ -39,6 +49,16 @@ export interface HonoContainer {
   voice: VoiceService;
   ordering: OrderingService;
   payments: PaymentsService;
+  tenancy: TenancyService;
+  settings: SettingsService;
+  inventory: InventoryService;
+  recipes: RecipesService;
+  procurement: ProcurementService;
+  crm: CrmService;
+  reservations: ReservationsService;
+  reports: ReportsService;
+  reviews: ReviewsService;
+  staffing: StaffingService;
   close: () => Promise<void>;
 }
 
@@ -76,6 +96,16 @@ export async function createHonoContainer(): Promise<HonoContainer> {
     voice: app.get(VoiceService),
     ordering: app.get(OrderingService),
     payments: app.get(PaymentsService),
+    tenancy: app.get(TenancyService),
+    settings: app.get(SettingsService),
+    inventory: app.get(InventoryService),
+    recipes: app.get(RecipesService),
+    procurement: app.get(ProcurementService),
+    crm: app.get(CrmService),
+    reservations: app.get(ReservationsService),
+    reports: app.get(ReportsService),
+    reviews: app.get(ReviewsService),
+    staffing: app.get(StaffingService),
     close: async () => {
       await app.close();
     },

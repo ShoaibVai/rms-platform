@@ -125,7 +125,7 @@ describe.skipIf(!enabled)('Hono guest read slice', () => {
     expect(invalid.body).toMatchObject({ status: 400, title: 'Invalid request' });
   });
 
-  it('serves staff auth, KDS, floor and the internal cart/voice bridge', async () => {
+  it('serves staff, guest ordering, admin and the internal cart/voice bridge', async () => {
     const login = await api<{ access_token: string }>('/s/auth/login', {
       method: 'POST',
       body: { email: 'waiter@demo.rms', password: 'demo1234!' },
@@ -171,6 +171,12 @@ describe.skipIf(!enabled)('Hono guest read slice', () => {
     expect(cart.status).toBe(200);
     expect(cart.body.guest_session_id).toBe(decoded.sid);
 
+    const cartSession = await api<{ guest_session_id: string }>(
+      `/i/cart/session?guest_session_id=${decoded.sid}`,
+      { token: serviceToken },
+    );
+    expect(cartSession.status).toBe(200);
+
     const menu = await api<{ items: Array<{ id: string; slug: string }> }>('/g/menu', {
       token: guest.body.session_token,
     });
@@ -208,6 +214,127 @@ describe.skipIf(!enabled)('Hono guest read slice', () => {
       { token: guest.body.session_token },
     );
     expect(payOptions.status).toBe(200);
+
+    const branchInfo = await api<{ persona_name: string | null }>('/g/branch-info', {
+      token: guest.body.session_token,
+    });
+    expect(branchInfo.status).toBe(200);
+
+    const manager = await api<{
+      access_token: string;
+      staff: { branch_ids: string[] };
+    }>('/s/auth/login', {
+      method: 'POST',
+      body: { email: 'manager@demo.rms', password: 'demo1234!' },
+    });
+    const managerToken = manager.body.access_token;
+    const branchId = manager.body.staff.branch_ids[0];
+    if (!branchId) throw new Error('manager has no branch');
+
+    const branches = await api<{ branches: Array<{ id: string }> }>('/a/branches', {
+      token: managerToken,
+    });
+    expect(branches.status).toBe(200);
+
+    const adminMenu = await api<{ items: unknown[] }>('/a/menu/items', {
+      token: managerToken,
+    });
+    expect(adminMenu.status).toBe(200);
+
+    const branchMenu = await api<{ items: unknown[] }>(`/a/branches/${branchId}/menu`, {
+      token: managerToken,
+    });
+    expect(branchMenu.status).toBe(200);
+
+    const qrSheet = await api<{ url: string }>(`/a/branches/${branchId}/qr-sheet?format=svg`, {
+      token: managerToken,
+    });
+    expect(qrSheet.status).toBe(200);
+    expect(qrSheet.body.url).toMatch(/^data:image\/svg\+xml/);
+
+    const settings = await api<{ settings: unknown[] }>('/a/settings', {
+      token: managerToken,
+    });
+    expect(settings.status).toBe(200);
+
+    const rbac = await api<{ roles: unknown[] }>('/a/rbac/roles', {
+      token: managerToken,
+    });
+    expect(rbac.status).toBe(200);
+
+    const switched = await api<{ session_token: string; branch_id: string }>(
+      `/a/branches/${branchId}/switch`,
+      { token: managerToken },
+    );
+    expect(switched.status).toBe(200);
+    expect(switched.body.branch_id).toBe(branchId);
+
+    const inventory = await api<{ levels: unknown[] }>(`/a/branches/${branchId}/inventory`, {
+      token: managerToken,
+    });
+    expect(inventory.status).toBe(200);
+
+    const movements = await api<{ movements: unknown[] }>(
+      `/a/branches/${branchId}/inventory/movements?limit=5`,
+      { token: managerToken },
+    );
+    expect(movements.status).toBe(200);
+
+    const recipes = await api<{ recipes: unknown[] }>('/a/recipes', { token: managerToken });
+    expect(recipes.status).toBe(200);
+
+    const ingredients = await api<{ ingredients: unknown[] }>('/a/recipes/ingredients', {
+      token: managerToken,
+    });
+    expect(ingredients.status).toBe(200);
+
+    const suppliers = await api<{ suppliers: unknown[] }>('/a/suppliers', {
+      token: managerToken,
+    });
+    expect(suppliers.status).toBe(200);
+
+    const guests = await api<{ data: unknown[] }>('/a/guests?limit=5', {
+      token: managerToken,
+    });
+    expect(guests.status).toBe(200);
+
+    const reservations = await api<{ reservations: unknown[] }>(
+      `/a/branches/${branchId}/reservations`,
+      { token: managerToken },
+    );
+    expect(reservations.status).toBe(200);
+
+    const sales = await api<{ rows: unknown[] }>(`/a/branches/${branchId}/reports/sales?by=item`, {
+      token: managerToken,
+    });
+    expect(sales.status).toBe(200);
+
+    const reviewsList = await api<{ reviews: unknown[] }>(`/a/branches/${branchId}/reviews`, {
+      token: managerToken,
+    });
+    expect(reviewsList.status).toBe(200);
+
+    const staffList = await api<{ staff: unknown[] }>('/a/staff', { token: managerToken });
+    expect(staffList.status).toBe(200);
+
+    const timeclock = await api<unknown>('/s/timeclock', { token: managerToken });
+    expect(timeclock.status).toBe(200);
+
+    const integrations = await api<unknown>(`/a/integrations?branch_id=${branchId}`, {
+      token: managerToken,
+    });
+    expect(integrations.status).toBe(200);
+
+    const managerFloor = await api<{ zones: unknown[] }>('/s/floor', {
+      token: managerToken,
+    });
+    expect(managerFloor.status).toBe(200);
+    const plan = await api<unknown>(`/a/branches/${branchId}/floor`, {
+      method: 'PUT',
+      token: managerToken,
+      body: { zones: managerFloor.body.zones },
+    });
+    expect(plan.status).toBe(200);
 
     const voice = await api<{ session_id: string; branch_id: string }>('/i/voice/sessions', {
       method: 'POST',
