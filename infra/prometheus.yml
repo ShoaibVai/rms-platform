@@ -2,16 +2,16 @@
 global:
   scrape_interval: 15s
 
+rule_files:
+  - '/etc/prometheus/rules.yml'
+
 scrape_configs:
   - job_name: api
-    static_configs: [{ targets: ['api:3000'] }] # /metrics (api instrumentation)
+    static_configs: [{ targets: ['api:3000'] }] # /metrics (socket delivery, AGENTS §5D)
   - job_name: worker
-    static_configs: [{ targets: ['worker:3101'] }] # in-house registry
+    static_configs: [{ targets: ['worker:3101'] }] # outbox pending + DLQ depth
   - job_name: voice-gateway
     static_configs: [{ targets: ['voice-gateway:3102'] }] # in-house registry
 
-# Key alerts (evaluated by Prometheus; see NFR doc §1 thresholds):
-#  - outbox_pending > 100 for 2m           => relay lag
-#  - socket_delivery_seconds p99 > 0.45    => KDS budget breach
-#  - voice_turn_latency p99 > 1.5s (5m)    => voice budget breach
-#  - dlq stream length > 0                 => consumer failures
+# Alerts (infra/prometheus-rules.yml): outbox backlog, DLQ depth, socket delivery
+# p99 > 0.45s, and published-but-never-dispatched. Thresholds follow docs/nfr.

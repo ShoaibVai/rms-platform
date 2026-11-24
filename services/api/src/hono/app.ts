@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { LOCALES, PERMISSION_KEYS, PREP_STATIONS, TABLE_STATUSES } from '@rms/shared-types';
 import { currentRequestContext } from '../platform/request-context.js';
+import { apiMetrics } from '../platform/metrics.js';
 import { badRequest, forbidden, rateLimited } from '../platform/problems.js';
 import { guestAuth, requireManager, requirePermission, serviceAuth, staffAuth } from './auth.js';
 import type { HonoContainer } from './container.js';
@@ -343,6 +344,11 @@ export function createHonoApp(container: HonoContainer) {
       await container.prisma.$queryRaw`SELECT 1`;
       const redis = await container.redis.ping();
       return c.json({ status: 'ok', database: 'ok', redis: redis === 'PONG' ? 'ok' : 'down' }, 200);
+    })
+    .get('/metrics', (c) => {
+      c.header('content-type', 'text/plain; version=0.0.4; charset=utf-8');
+      c.header('cache-control', 'no-store');
+      return c.body(apiMetrics.render(), 200);
     })
     .post('/g/session', async (c) => {
       const body = await jsonBody(c, guestSessionSchema);

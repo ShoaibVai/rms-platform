@@ -29,6 +29,7 @@ export interface HonoRoutePolicy {
 export const HONO_ROUTE_POLICIES: readonly HonoRoutePolicy[] = [
   // ---- public -------------------------------------------------------------
   { method: 'GET', path: '/health', surface: 'public' },
+  { method: 'GET', path: '/metrics', surface: 'public' },
   { method: 'POST', path: '/g/session', surface: 'public' },
   { method: 'POST', path: '/s/auth/login', surface: 'public' },
   { method: 'POST', path: '/s/auth/refresh', surface: 'public' },

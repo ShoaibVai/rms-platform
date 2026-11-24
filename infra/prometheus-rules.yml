@@ -1,0 +1,46 @@
+# Prometheus alert rules for the RMS API / worker (AGENTS §5D, docs/nfr).
+#
+# Metric provenance:
+#   rms_outbox_pending       worker  /metrics (:3101) — relay backlog
+#   rms_events_dlq_length    worker  /metrics (:3101) — DLQ depth
+#   socket_delivery_seconds  api     /metrics (:3000) — commit → Socket.IO dispatch
+groups:
+  - name: rms-relay
+    rules:
+      - alert: OutboxBacklog
+        expr: rms_outbox_pending > 100
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Outbox relay is falling behind'
+          description: '{{ $value }} unpublished outbox rows for 2m; realtime and consumers are lagging.'
+
+      - alert: EventDlqNotEmpty
+        expr: rms_events_dlq_length > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'Events are landing in the DLQ'
+          description: 'rms:events:dlq has {{ $value }} entries; a consumer is rejecting events (ADR-003).'
+
+  - name: rms-realtime
+    rules:
+      - alert: SocketDeliveryBudgetBreach
+        expr: histogram_quantile(0.99, sum by (le) (rate(socket_delivery_seconds_bucket[5m]))) > 0.45
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Socket.IO delivery exceeds the KDS budget'
+          description: 'p99 commit→socket delivery is {{ $value }}s (budget 0.45s, target 0.3s).'
+
+      - alert: SocketDeliverySilent
+        expr: sum(rate(socket_delivery_total[15m])) == 0 and sum(rate(rms_outbox_published_total[15m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Events are published but never dispatched to sockets'
+          description: 'Check the socket emitter consumer group and the Redis adapter.'

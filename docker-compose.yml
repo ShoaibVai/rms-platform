@@ -150,6 +150,7 @@ services:
     image: prom/prometheus
     volumes:
       - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/prometheus-rules.yml:/etc/prometheus/rules.yml:ro
     profiles: ['observability']
     restart: unless-stopped
 

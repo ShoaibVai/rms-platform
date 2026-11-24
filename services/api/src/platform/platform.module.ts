@@ -6,6 +6,7 @@ import { APP_CONFIG } from '../config/tokens.js';
 import { DatabaseModule } from './database.module.js';
 import { HealthController } from './health.controller.js';
 import { AppLogger } from './logger.service.js';
+import { MetricsController } from './metrics.controller.js';
 import { ProblemDetailsFilter } from './problem-details.filter.js';
 import { RateLimitService } from './rate-limit.service.js';
 import { RedisModule } from './redis.module.js';
@@ -14,7 +15,7 @@ import { TenantService } from './tenant.service.js';
 @Global()
 @Module({
   imports: [DatabaseModule, RedisModule],
-  controllers: [HealthController],
+  controllers: [HealthController, MetricsController],
   providers: [
     { provide: APP_CONFIG, useFactory: () => loadEnv() },
     AppConfig,
