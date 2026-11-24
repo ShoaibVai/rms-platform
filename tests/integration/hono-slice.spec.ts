@@ -124,4 +124,78 @@ describe.skipIf(!enabled)('Hono guest read slice', () => {
     expect(invalid.status).toBe(400);
     expect(invalid.body).toMatchObject({ status: 400, title: 'Invalid request' });
   });
+
+  it('serves staff auth, KDS, floor and the internal cart/voice bridge', async () => {
+    const login = await api<{ access_token: string }>('/s/auth/login', {
+      method: 'POST',
+      body: { email: 'waiter@demo.rms', password: 'demo1234!' },
+    });
+    expect(login.status).toBe(200);
+    expect(login.body.access_token).toBeTruthy();
+
+    const me = await api<{ id: string; permissions: string[] }>('/s/me', {
+      token: login.body.access_token,
+    });
+    expect(me.status).toBe(200);
+    expect(me.body.id).toBeTruthy();
+
+    const floor = await api<{ tables: unknown[] }>('/s/floor', {
+      token: login.body.access_token,
+    });
+    expect(floor.status).toBe(200);
+
+    const chefLogin = await api<{ access_token: string }>('/s/auth/login', {
+      method: 'POST',
+      body: { email: 'chef@demo.rms', password: 'demo1234!' },
+    });
+    const tickets = await api<{ tickets: unknown[] }>('/s/kds/tickets', {
+      token: chefLogin.body.access_token,
+    });
+    expect(tickets.status).toBe(200);
+    expect(Array.isArray(tickets.body.tickets)).toBe(true);
+
+    const guest = await api<{ session_token: string }>('/g/session', {
+      method: 'POST',
+      body: { qr_token: 'qr-branch-1-t09' },
+    });
+    const decoded = JSON.parse(
+      Buffer.from(guest.body.session_token.split('.')[0] ?? '', 'base64url').toString('utf8'),
+    ) as { sid: string };
+    const serviceToken = process.env.INTERNAL_SERVICE_TOKEN;
+    if (!serviceToken) throw new Error('INTERNAL_SERVICE_TOKEN is required');
+
+    const cart = await api<{ guest_session_id: string }>(
+      `/i/cart?guest_session_id=${decoded.sid}`,
+      { token: serviceToken },
+    );
+    expect(cart.status).toBe(200);
+    expect(cart.body.guest_session_id).toBe(decoded.sid);
+
+    const menu = await api<{ items: Array<{ id: string; slug: string }> }>('/g/menu', {
+      token: guest.body.session_token,
+    });
+    const itemId =
+      menu.body.items.find((item) => item.slug === 'chicken-tikka')?.id ?? menu.body.items[0]?.id;
+    if (!itemId) throw new Error('seeded menu has no items');
+    const added = await api<{ items: unknown[] }>('/i/cart/items', {
+      method: 'POST',
+      token: serviceToken,
+      body: {
+        guest_session_id: decoded.sid,
+        menu_item_id: itemId,
+        qty: 1,
+        modifier_ids: [],
+      },
+    });
+    expect(added.status).toBe(201);
+    expect(Array.isArray(added.body.items)).toBe(true);
+
+    const voice = await api<{ session_id: string; branch_id: string }>('/i/voice/sessions', {
+      method: 'POST',
+      token: serviceToken,
+      body: { guest_token: guest.body.session_token, locale: 'en' },
+    });
+    expect(voice.status).toBe(201);
+    expect(voice.body.session_id).toBeTruthy();
+  });
 });

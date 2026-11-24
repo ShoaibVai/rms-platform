@@ -1,5 +1,11 @@
 import type { MiddlewareHandler } from 'hono';
-import { setActor, setTenant } from '../platform/request-context.js';
+import type { PermissionKey } from '@rms/shared-types';
+import {
+  currentRequestContext,
+  setActor,
+  setPermissions,
+  setTenant,
+} from '../platform/request-context.js';
 import { forbidden, rateLimited, unauthorized } from '../platform/problems.js';
 import type { HonoContainer } from './container.js';
 
@@ -70,6 +76,68 @@ export function guestAuth(container: HonoContainer): MiddlewareHandler {
       branchId: claims.bid,
       tableId: claims.tid,
     });
+    await next();
+  };
+}
+
+/** Staff/admin authentication: RS256 JWT, verified claims only. */
+export function staffAuth(container: HonoContainer): MiddlewareHandler {
+  return async (c, next) => {
+    const token = bearerToken(c.req.header('authorization'));
+    if (!token) throw unauthorized();
+    const claims = await container.tokens.verifyStaffAccessToken(token);
+    setTenant({ orgId: claims.org_id, branchIds: claims.branch_ids });
+    setActor({
+      kind: 'staff',
+      staffId: claims.sub,
+      orgId: claims.org_id,
+      branchIds: claims.branch_ids,
+      roleKeys: claims.role_keys,
+    });
+    await next();
+  };
+}
+
+/** RBAC at the route, before the Drizzle/Prisma query and RLS. */
+export function requirePermission(
+  container: HonoContainer,
+  permission: PermissionKey,
+): MiddlewareHandler {
+  return async (_c, next) => {
+    const actor = currentRequestContext()?.actor;
+    if (!actor) throw unauthorized();
+    if (actor.kind !== 'staff') throw forbidden('This action requires a staff role');
+    const permissions = await container.roles.permissionsFor(actor.orgId, actor.roleKeys);
+    setPermissions(permissions);
+    if (!permissions.has(permission)) throw forbidden(`Missing permission: ${permission}`);
+    await next();
+  };
+}
+
+/** Admin routes without an explicit permission still require manager or above. */
+export function requireManager(container: HonoContainer): MiddlewareHandler {
+  return async (_c, next) => {
+    const actor = currentRequestContext()?.actor;
+    if (!actor) throw unauthorized();
+    if (actor.kind !== 'staff') throw forbidden('This action requires a staff role');
+    const adminRoles = ['manager', 'admin', 'owner'];
+    if (!actor.roleKeys.some((role) => adminRoles.includes(role))) {
+      throw forbidden('Admin surface requires a manager or higher role');
+    }
+    const permissions = await container.roles.permissionsFor(actor.orgId, actor.roleKeys);
+    setPermissions(permissions);
+    await next();
+  };
+}
+
+/** Internal `/i` surface: service token only. */
+export function serviceAuth(container: HonoContainer): MiddlewareHandler {
+  return async (c, next) => {
+    const token = bearerToken(c.req.header('authorization'));
+    if (!token || !container.tokens.verifyServiceToken(token)) {
+      throw unauthorized('Invalid service token');
+    }
+    setActor({ kind: 'service', name: 'internal' });
     await next();
   };
 }

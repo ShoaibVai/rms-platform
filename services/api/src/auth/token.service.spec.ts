@@ -30,6 +30,7 @@ function buildService(): TokenService {
     GUEST_RATE_LIMIT_PER_MIN: 60,
     LOGIN_RATE_LIMIT_PER_MIN: 5,
     OUTBOX_RELAY_IN_API: false,
+    SOCKET_EMITTER_ENABLED: false,
     OUTBOX_POLL_MS: 200,
     SOCKET_CONSUMER_GROUP: 'api-sockets-test',
     CORS_ORIGINS: 'http://localhost:5173',

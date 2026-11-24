@@ -35,6 +35,10 @@ export class SocketEmitterService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   async onModuleInit(): Promise<void> {
+    if (!this.config.env.SOCKET_EMITTER_ENABLED) {
+      this.logger.log('socket emitter disabled for this process');
+      return;
+    }
     this.stream = this.redis.duplicate();
     try {
       await this.stream.xgroup('CREATE', EVENTS_STREAM, this.group, '0', 'MKSTREAM');
