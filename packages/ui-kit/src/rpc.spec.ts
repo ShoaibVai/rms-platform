@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createRmsClient } from './rpc.js';
+import type { RmsClient, RpcRequest } from './rpc.js';
 
 interface Recorded {
   url: string;
@@ -58,5 +59,21 @@ describe('createRmsClient', () => {
     );
     expect(call?.method).toBe('POST');
     expect(call?.headers.get('idempotency-key')).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it('types request bodies from zValidator (ADR-015)', () => {
+    // Body type flows from `zValidator('json', createOrderSchema)` into hc.
+    type CreateOrderBody = RpcRequest<RmsClient['g']['orders']['$post']>['json'];
+    const valid: CreateOrderBody = { items: [{ menu_item_id: 'item', qty: 2 }] };
+    expect(valid.items[0]?.qty).toBe(2);
+
+    // Compile-time only: never invoked (a runtime call would hit the network).
+    const compileTimeCheck = (client: RmsClient): void => {
+      // @ts-expect-error qty is numeric in the schema; a string must not type-check
+      void client.g.orders.$post({ json: { items: [{ menu_item_id: 'item', qty: 'two' }] } });
+      // @ts-expect-error zValidator makes the json body required
+      void client.g.orders.$post();
+    };
+    void compileTimeCheck;
   });
 });

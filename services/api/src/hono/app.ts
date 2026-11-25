@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { LOCALES, PERMISSION_KEYS, PREP_STATIONS, TABLE_STATUSES } from '@rms/shared-types';
 import { currentRequestContext } from '../platform/request-context.js';
@@ -309,27 +310,25 @@ function branchFor(actor: { branchIds: string[] }, requested: string | undefined
   return branch;
 }
 
-async function jsonBody<T>(
-  c: { req: { json: () => Promise<unknown> } },
-  schema: z.ZodType<T>,
-): Promise<T> {
-  let raw: unknown;
-  try {
-    raw = await c.req.json();
-  } catch {
-    throw badRequest('Request body must be valid JSON');
-  }
-  const parsed = schema.safeParse(raw);
-  if (!parsed.success) throw parsed.error;
-  return parsed.data;
-}
-
 async function rawJson(c: { req: { json: () => Promise<unknown> } }): Promise<unknown> {
   try {
     return await c.req.json();
   } catch {
     throw badRequest('Request body must be valid JSON');
   }
+}
+
+/**
+ * JSON body validator on the route chain (ADR-015 point 1).
+ *
+ * `zValidator` carries the body type into the route so `hc<AppType>` types
+ * `json` on the client. The hook rethrows the `ZodError` so `problemHandler`
+ * keeps emitting RFC 9457 `validation-failed` problems.
+ */
+function json<S extends z.ZodTypeAny>(schema: S) {
+  return zValidator('json', schema, (result) => {
+    if (!result.success) throw result.error;
+  });
 }
 
 /**
@@ -350,8 +349,8 @@ export function createHonoApp(container: HonoContainer) {
       c.header('cache-control', 'no-store');
       return c.body(apiMetrics.render(), 200);
     })
-    .post('/g/session', async (c) => {
-      const body = await jsonBody(c, guestSessionSchema);
+    .post('/g/session', json(guestSessionSchema), async (c) => {
+      const body = c.req.valid('json');
       return c.json(await container.qr.mintSession(body.qr_token), 201);
     })
     .use('/g/*', guestAuth(container), idempotency(container))
@@ -378,9 +377,9 @@ export function createHonoApp(container: HonoContainer) {
       const actor = guestActor();
       return c.json(await container.settings.guestInfo(actor.orgId, actor.branchId), 200);
     })
-    .post('/g/orders', async (c) => {
+    .post('/g/orders', json(createOrderSchema), async (c) => {
       const actor = guestActor();
-      const body = await jsonBody(c, createOrderSchema);
+      const body = c.req.valid('json');
       return c.json(
         await container.ordering.createGuestOrder({
           orgId: actor.orgId,
@@ -404,9 +403,9 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .post('/g/orders/:id/items', async (c) => {
+    .post('/g/orders/:id/items', json(createOrderSchema), async (c) => {
       const actor = guestActor();
-      const body = await jsonBody(c, createOrderSchema);
+      const body = c.req.valid('json');
       return c.json(
         await container.ordering.addGuestItems({
           orgId: actor.orgId,
@@ -431,10 +430,10 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .post('/g/human-help', async (c) => {
+    .post('/g/human-help', json(guestHumanHelpSchema), async (c) => {
       const actor = guestActor();
       if (!actor.tableId) throw forbidden('Human help requires a table session');
-      const body = await jsonBody(c, guestHumanHelpSchema);
+      const body = c.req.valid('json');
       return c.json(
         await container.ordering.requestHumanHelp({
           orgId: actor.orgId,
@@ -446,9 +445,9 @@ export function createHonoApp(container: HonoContainer) {
         201,
       );
     })
-    .post('/g/orders/:id/pay/init', async (c) => {
+    .post('/g/orders/:id/pay/init', json(paymentInitSchema), async (c) => {
       const actor = guestActor();
-      const body = await jsonBody(c, paymentInitSchema);
+      const body = c.req.valid('json');
       return c.json(
         await container.payments.initPayment(
           { orgId: actor.orgId, branchId: actor.branchId, guestSessionId: actor.guestSessionId },
@@ -458,9 +457,9 @@ export function createHonoApp(container: HonoContainer) {
         201,
       );
     })
-    .post('/g/orders/:id/pay/split', async (c) => {
+    .post('/g/orders/:id/pay/split', json(paymentSplitSchema), async (c) => {
       const actor = guestActor();
-      const body = await jsonBody(c, paymentSplitSchema);
+      const body = c.req.valid('json');
       return c.json(
         await container.payments.split(
           { orgId: actor.orgId, branchId: actor.branchId, guestSessionId: actor.guestSessionId },
@@ -470,9 +469,9 @@ export function createHonoApp(container: HonoContainer) {
         201,
       );
     })
-    .post('/g/orders/:id/pay/cash-claim', async (c) => {
+    .post('/g/orders/:id/pay/cash-claim', json(cashClaimSchema), async (c) => {
       const actor = guestActor();
-      const body = await jsonBody(c, cashClaimSchema);
+      const body = c.req.valid('json');
       return c.json(
         await container.payments.claimCash(
           { orgId: actor.orgId, branchId: actor.branchId, guestSessionId: actor.guestSessionId },
@@ -492,9 +491,9 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .post('/g/orders/:id/pay/qr-claim', async (c) => {
+    .post('/g/orders/:id/pay/qr-claim', json(qrClaimSchema), async (c) => {
       const actor = guestActor();
-      const body = await jsonBody(c, qrClaimSchema);
+      const body = c.req.valid('json');
       return c.json(
         await container.payments.claimQr(
           { orgId: actor.orgId, branchId: actor.branchId, guestSessionId: actor.guestSessionId },
@@ -504,9 +503,9 @@ export function createHonoApp(container: HonoContainer) {
         201,
       );
     })
-    .post('/g/orders/:id/tip', async (c) => {
+    .post('/g/orders/:id/tip', json(tipSchema), async (c) => {
       const actor = guestActor();
-      const body = await jsonBody(c, tipSchema);
+      const body = c.req.valid('json');
       return c.json(
         await container.payments.addTip(
           { orgId: actor.orgId, branchId: actor.branchId, guestSessionId: actor.guestSessionId },
@@ -526,9 +525,9 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .post('/g/orders/:id/review', async (c) => {
+    .post('/g/orders/:id/review', json(createReviewSchema), async (c) => {
       const actor = guestActor();
-      const body = await jsonBody(c, createReviewSchema);
+      const body = c.req.valid('json');
       return c.json(
         await container.reviews.createGuest({
           orgId: actor.orgId,
@@ -541,8 +540,8 @@ export function createHonoApp(container: HonoContainer) {
         201,
       );
     })
-    .post('/s/auth/login', async (c) => {
-      const body = await jsonBody(c, loginSchema);
+    .post('/s/auth/login', json(loginSchema), async (c) => {
+      const body = c.req.valid('json');
       const ip = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown';
       const limit = await container.rateLimits.consume(
         `login:${ip}:${body.email.toLowerCase()}`,
@@ -552,13 +551,13 @@ export function createHonoApp(container: HonoContainer) {
       if (!limit.allowed) throw rateLimited(limit.retryAfterSeconds);
       return c.json(await container.auth.login(body.email, body.password), 200);
     })
-    .post('/s/auth/refresh', async (c) => {
-      const body = await jsonBody(c, refreshSchema);
+    .post('/s/auth/refresh', json(refreshSchema), async (c) => {
+      const body = c.req.valid('json');
       return c.json(await container.auth.refresh(body.refresh_token), 200);
     })
     .use('/s/*', staffAuth(container), idempotency(container))
-    .post('/s/auth/logout', async (c) => {
-      const body = await jsonBody(c, refreshSchema);
+    .post('/s/auth/logout', json(refreshSchema), async (c) => {
+      const body = c.req.valid('json');
       await container.auth.logout(body.refresh_token);
       return c.body(null, 204);
     })
@@ -575,46 +574,56 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .post('/s/timeclock', requirePermission(container, 'orders.create'), async (c) => {
-      const actor = staffActor();
-      const body = await jsonBody(c, clockSchema);
-      const branchId = actor.branchIds[0];
-      if (!branchId) throw badRequest('No branch in token scope');
-      return c.json(
-        await container.staffing.clock({
-          orgId: actor.orgId,
-          branchId,
-          staffId: actor.staffId,
-          action: body.action,
-        }),
-        200,
-      );
-    })
+    .post(
+      '/s/timeclock',
+      requirePermission(container, 'orders.create'),
+      json(clockSchema),
+      async (c) => {
+        const actor = staffActor();
+        const body = c.req.valid('json');
+        const branchId = actor.branchIds[0];
+        if (!branchId) throw badRequest('No branch in token scope');
+        return c.json(
+          await container.staffing.clock({
+            orgId: actor.orgId,
+            branchId,
+            staffId: actor.staffId,
+            action: body.action,
+          }),
+          200,
+        );
+      },
+    )
     .get('/s/timeclock', requirePermission(container, 'orders.create'), async (c) => {
       const actor = staffActor();
       const branchId = actor.branchIds[0];
       if (!branchId) throw badRequest('No branch in token scope');
       return c.json(await container.staffing.current(actor.orgId, branchId, actor.staffId), 200);
     })
-    .post('/s/orders', requirePermission(container, 'orders.create'), async (c) => {
-      const actor = staffActor();
-      const body = await jsonBody(c, staffCreateOrderSchema);
-      return c.json(
-        await container.ordering.createStaffOrder({
-          orgId: actor.orgId,
-          branchIds: actor.branchIds,
-          staffId: actor.staffId,
-          roleKeys: actor.roleKeys,
-          dto: {
-            table_id: body.table_id,
-            channel: body.channel,
-            items: body.items,
-            allergy_flags: body.allergy_flags,
-          },
-        }),
-        201,
-      );
-    })
+    .post(
+      '/s/orders',
+      requirePermission(container, 'orders.create'),
+      json(staffCreateOrderSchema),
+      async (c) => {
+        const actor = staffActor();
+        const body = c.req.valid('json');
+        return c.json(
+          await container.ordering.createStaffOrder({
+            orgId: actor.orgId,
+            branchIds: actor.branchIds,
+            staffId: actor.staffId,
+            roleKeys: actor.roleKeys,
+            dto: {
+              table_id: body.table_id,
+              channel: body.channel,
+              items: body.items,
+              allergy_flags: body.allergy_flags,
+            },
+          }),
+          201,
+        );
+      },
+    )
     .post('/s/orders/:id/fire', requirePermission(container, 'orders.fire'), async (c) => {
       const actor = staffActor();
       return c.json(
@@ -630,9 +639,10 @@ export function createHonoApp(container: HonoContainer) {
     .post(
       '/s/orders/:id/lines/:lineId/void',
       requirePermission(container, 'orders.create'),
+      json(voidLineSchema),
       async (c) => {
         const actor = staffActor();
-        const body = await jsonBody(c, voidLineSchema);
+        const body = c.req.valid('json');
         const permissions = currentRequestContext()?.permissions ?? new Set<string>();
         return c.json(
           await container.ordering.voidLine({
@@ -653,9 +663,10 @@ export function createHonoApp(container: HonoContainer) {
     .post(
       '/s/orders/:id/lines/:lineId/comp',
       requirePermission(container, 'orders.create'),
+      json(voidLineSchema),
       async (c) => {
         const actor = staffActor();
-        const body = await jsonBody(c, voidLineSchema);
+        const body = c.req.valid('json');
         const permissions = currentRequestContext()?.permissions ?? new Set<string>();
         return c.json(
           await container.ordering.voidLine({
@@ -686,9 +697,10 @@ export function createHonoApp(container: HonoContainer) {
     .post(
       '/s/approvals/:id/decide',
       requirePermission(container, 'approvals.decide'),
+      json(approvalDecisionSchema),
       async (c) => {
         const actor = staffActor();
-        const body = await jsonBody(c, approvalDecisionSchema);
+        const body = c.req.valid('json');
         return c.json(
           await container.ordering.decideApproval({
             orgId: actor.orgId,
@@ -706,9 +718,10 @@ export function createHonoApp(container: HonoContainer) {
     .post(
       '/s/orders/:id/cash-collected',
       requirePermission(container, 'orders.fire'),
+      json(cashCollectedSchema),
       async (c) => {
         const actor = staffActor();
-        const body = await jsonBody(c, cashCollectedSchema);
+        const body = c.req.valid('json');
         return c.json(
           await container.payments.cashCollected({
             orgId: actor.orgId,
@@ -735,9 +748,10 @@ export function createHonoApp(container: HonoContainer) {
     .post(
       '/s/payments/:paymentId/decide',
       requirePermission(container, 'orders.fire'),
+      json(qrDecisionSchema),
       async (c) => {
         const actor = staffActor();
-        const body = await jsonBody(c, qrDecisionSchema);
+        const body = c.req.valid('json');
         return c.json(
           await container.payments.decideQr({
             orgId: actor.orgId,
@@ -777,21 +791,26 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .post('/s/kds/tickets/:orderId/recall', requirePermission(container, 'kds.bump'), async (c) => {
-      const actor = staffActor();
-      const body = await jsonBody(c, recallSchema);
-      return c.json(
-        await container.kds.recall({
-          orgId: actor.orgId,
-          branchIds: actor.branchIds,
-          staffId: actor.staffId,
-          roleKey: actor.roleKeys[0] ?? null,
-          orderId: uuidParam(c, 'orderId'),
-          lineIds: body.line_ids,
-        }),
-        200,
-      );
-    })
+    .post(
+      '/s/kds/tickets/:orderId/recall',
+      requirePermission(container, 'kds.bump'),
+      json(recallSchema),
+      async (c) => {
+        const actor = staffActor();
+        const body = c.req.valid('json');
+        return c.json(
+          await container.kds.recall({
+            orgId: actor.orgId,
+            branchIds: actor.branchIds,
+            staffId: actor.staffId,
+            roleKey: actor.roleKeys[0] ?? null,
+            orderId: uuidParam(c, 'orderId'),
+            lineIds: body.line_ids,
+          }),
+          200,
+        );
+      },
+    )
     .post(
       '/s/kds/tickets/:orderId/reprint',
       requirePermission(container, 'kds.bump'),
@@ -816,22 +835,27 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .patch('/s/tables/:id', requirePermission(container, 'floor.edit'), async (c) => {
-      const actor = staffActor();
-      const body = await jsonBody(c, tablePatchSchema);
-      const branchId = branchFor(actor, c.req.query('branch_id'));
-      return c.json(
-        await container.floor.setTableStatus({
-          orgId: actor.orgId,
-          branchId,
-          tableId: uuidParam(c, 'id'),
-          status: body.status as never,
-          actorId: actor.staffId,
-          actorRole: actor.roleKeys[0] ?? null,
-        }),
-        200,
-      );
-    })
+    .patch(
+      '/s/tables/:id',
+      requirePermission(container, 'floor.edit'),
+      json(tablePatchSchema),
+      async (c) => {
+        const actor = staffActor();
+        const body = c.req.valid('json');
+        const branchId = branchFor(actor, c.req.query('branch_id'));
+        return c.json(
+          await container.floor.setTableStatus({
+            orgId: actor.orgId,
+            branchId,
+            tableId: uuidParam(c, 'id'),
+            status: body.status as never,
+            actorId: actor.staffId,
+            actorRole: actor.roleKeys[0] ?? null,
+          }),
+          200,
+        );
+      },
+    )
     .get('/s/shifts/current', async (c) => {
       const actor = staffActor();
       return c.json(
@@ -843,9 +867,9 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .post('/s/shifts/:id/close', async (c) => {
+    .post('/s/shifts/:id/close', json(closeShiftSchema), async (c) => {
       const actor = staffActor();
-      const body = await jsonBody(c, closeShiftSchema);
+      const body = c.req.valid('json');
       const branchId = branchFor(actor, c.req.query('branch_id'));
       return c.json(
         await container.floor.closeShift({
@@ -873,11 +897,12 @@ export function createHonoApp(container: HonoContainer) {
     .put(
       '/a/branches/:id/payment-methods',
       requirePermission(container, 'menu.overrides'),
+      json(putPaymentMethodsSchema),
       async (c) => {
         const actor = staffActor();
         const branchId = uuidParam(c, 'id');
         if (!actor.branchIds.includes(branchId)) throw forbidden('Branch scope');
-        const body = await jsonBody(c, putPaymentMethodsSchema);
+        const body = c.req.valid('json');
         return c.json(
           await container.payments.putPaymentMethods({
             orgId: actor.orgId,
@@ -889,41 +914,56 @@ export function createHonoApp(container: HonoContainer) {
         );
       },
     )
-    .put('/a/branches/:id/floor', requirePermission(container, 'floor.edit'), async (c) => {
-      const actor = staffActor();
-      const branchId = uuidParam(c, 'id');
-      if (!actor.branchIds.includes(branchId)) throw forbidden('Branch scope');
-      const body = await jsonBody(c, floorPlanSchema);
-      return c.json(
-        await container.floor.replaceFloorPlan({
-          orgId: actor.orgId,
-          branchId,
-          staffId: actor.staffId,
-          zones: body.zones,
-        }),
-        200,
-      );
-    })
+    .put(
+      '/a/branches/:id/floor',
+      requirePermission(container, 'floor.edit'),
+      json(floorPlanSchema),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId)) throw forbidden('Branch scope');
+        const body = c.req.valid('json');
+        return c.json(
+          await container.floor.replaceFloorPlan({
+            orgId: actor.orgId,
+            branchId,
+            staffId: actor.staffId,
+            zones: body.zones,
+          }),
+          200,
+        );
+      },
+    )
     .get('/a/branches', requireManager(container), async (c) => {
       const actor = staffActor();
       return c.json(await container.tenancy.listBranches(actor.orgId), 200);
     })
-    .post('/a/branches', requirePermission(container, 'branches.manage'), async (c) => {
-      const actor = staffActor();
-      const body = await jsonBody(c, branchCreateSchema);
-      return c.json(await container.tenancy.createBranch(actor.orgId, body, actor.staffId), 201);
-    })
-    .patch('/a/branches/:id', requirePermission(container, 'branches.manage'), async (c) => {
-      const actor = staffActor();
-      const branchId = uuidParam(c, 'id');
-      if (!actor.branchIds.includes(branchId))
-        throw forbidden('Branch is outside your token scope');
-      const body = await jsonBody(c, branchUpdateSchema);
-      return c.json(
-        await container.tenancy.updateBranch(actor.orgId, branchId, body, actor.staffId),
-        200,
-      );
-    })
+    .post(
+      '/a/branches',
+      requirePermission(container, 'branches.manage'),
+      json(branchCreateSchema),
+      async (c) => {
+        const actor = staffActor();
+        const body = c.req.valid('json');
+        return c.json(await container.tenancy.createBranch(actor.orgId, body, actor.staffId), 201);
+      },
+    )
+    .patch(
+      '/a/branches/:id',
+      requirePermission(container, 'branches.manage'),
+      json(branchUpdateSchema),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        const body = c.req.valid('json');
+        return c.json(
+          await container.tenancy.updateBranch(actor.orgId, branchId, body, actor.staffId),
+          200,
+        );
+      },
+    )
     .get('/a/branches/:id/qr-sheet', requirePermission(container, 'menu.publish'), async (c) => {
       const actor = staffActor();
       const branchId = uuidParam(c, 'id');
@@ -960,33 +1000,52 @@ export function createHonoApp(container: HonoContainer) {
       const actor = staffActor();
       return c.json(await container.menu.listItems(actor.orgId), 200);
     })
-    .post('/a/menu/items', requirePermission(container, 'menu.publish'), async (c) => {
-      const actor = staffActor();
-      const body = await jsonBody(c, menuItemCreateSchema);
-      return c.json(await container.menu.createItem(actor.orgId, body, actor.staffId), 201);
-    })
-    .patch('/a/menu/items/:id', requirePermission(container, 'menu.publish'), async (c) => {
-      const actor = staffActor();
-      const body = await jsonBody(c, menuItemUpdateSchema);
-      return c.json(
-        await container.menu.updateItem(uuidParam(c, 'id'), actor.orgId, body, actor.staffId),
-        200,
-      );
-    })
-    .post('/a/menu/publish', requirePermission(container, 'menu.publish'), async (c) => {
-      const actor = staffActor();
-      const body = await jsonBody(c, publishMenuSchema);
-      container.menu.assertBranchScope(body.branch_id, actor.branchIds);
-      return c.json(await container.menu.publish(body.branch_id, actor.orgId, actor.staffId), 200);
-    })
+    .post(
+      '/a/menu/items',
+      requirePermission(container, 'menu.publish'),
+      json(menuItemCreateSchema),
+      async (c) => {
+        const actor = staffActor();
+        const body = c.req.valid('json');
+        return c.json(await container.menu.createItem(actor.orgId, body, actor.staffId), 201);
+      },
+    )
+    .patch(
+      '/a/menu/items/:id',
+      requirePermission(container, 'menu.publish'),
+      json(menuItemUpdateSchema),
+      async (c) => {
+        const actor = staffActor();
+        const body = c.req.valid('json');
+        return c.json(
+          await container.menu.updateItem(uuidParam(c, 'id'), actor.orgId, body, actor.staffId),
+          200,
+        );
+      },
+    )
+    .post(
+      '/a/menu/publish',
+      requirePermission(container, 'menu.publish'),
+      json(publishMenuSchema),
+      async (c) => {
+        const actor = staffActor();
+        const body = c.req.valid('json');
+        container.menu.assertBranchScope(body.branch_id, actor.branchIds);
+        return c.json(
+          await container.menu.publish(body.branch_id, actor.orgId, actor.staffId),
+          200,
+        );
+      },
+    )
     .put(
       '/a/branches/:id/overrides/:itemId',
       requirePermission(container, 'menu.overrides'),
+      json(branchOverrideSchema),
       async (c) => {
         const actor = staffActor();
         const branchId = uuidParam(c, 'id');
         container.menu.assertBranchScope(branchId, actor.branchIds);
-        const body = await jsonBody(c, branchOverrideSchema);
+        const body = c.req.valid('json');
         return c.json(
           await container.menu.putOverride(
             branchId,
@@ -1022,21 +1081,26 @@ export function createHonoApp(container: HonoContainer) {
       const actor = staffActor();
       return c.json(await container.settings.listSettings(actor.orgId), 200);
     })
-    .put('/a/settings/:key', requirePermission(container, 'rbac.manage'), async (c) => {
-      const actor = staffActor();
-      const key = c.req.param('key') ?? '';
-      if (!/^[a-z0-9_.-]{1,80}$/.test(key)) throw badRequest('Invalid setting key');
-      const body = await jsonBody(c, putSettingSchema);
-      return c.json(
-        await container.settings.putSetting({
-          orgId: actor.orgId,
-          staffId: actor.staffId,
-          key,
-          value: body.value,
-        }),
-        200,
-      );
-    })
+    .put(
+      '/a/settings/:key',
+      requirePermission(container, 'rbac.manage'),
+      json(putSettingSchema),
+      async (c) => {
+        const actor = staffActor();
+        const key = c.req.param('key') ?? '';
+        if (!/^[a-z0-9_.-]{1,80}$/.test(key)) throw badRequest('Invalid setting key');
+        const body = c.req.valid('json');
+        return c.json(
+          await container.settings.putSetting({
+            orgId: actor.orgId,
+            staffId: actor.staffId,
+            key,
+            value: body.value,
+          }),
+          200,
+        );
+      },
+    )
     .get('/a/rbac/roles', requirePermission(container, 'reports.view.branch'), async (c) => {
       const actor = staffActor();
       return c.json(await container.settings.rbacMatrix(actor.orgId), 200);
@@ -1044,9 +1108,10 @@ export function createHonoApp(container: HonoContainer) {
     .put(
       '/a/rbac/roles/:roleId/permissions',
       requirePermission(container, 'rbac.manage'),
+      json(putRolePermissionsSchema),
       async (c) => {
         const actor = staffActor();
-        const body = await jsonBody(c, putRolePermissionsSchema);
+        const body = c.req.valid('json');
         return c.json(
           await container.settings.putRolePermissions({
             orgId: actor.orgId,
@@ -1098,12 +1163,13 @@ export function createHonoApp(container: HonoContainer) {
     .post(
       '/a/branches/:id/inventory/adjust',
       requirePermission(container, 'inventory.adjust'),
+      json(inventoryAdjustSchema),
       async (c) => {
         const actor = staffActor();
         const branchId = uuidParam(c, 'id');
         if (!actor.branchIds.includes(branchId))
           throw forbidden('Branch is outside your token scope');
-        const body = await jsonBody(c, inventoryAdjustSchema);
+        const body = c.req.valid('json');
         return c.json(
           await container.inventory.adjust({
             orgId: actor.orgId,
@@ -1118,12 +1184,13 @@ export function createHonoApp(container: HonoContainer) {
     .post(
       '/a/branches/:id/inventory/waste',
       requirePermission(container, 'inventory.waste'),
+      json(inventoryWasteSchema),
       async (c) => {
         const actor = staffActor();
         const branchId = uuidParam(c, 'id');
         if (!actor.branchIds.includes(branchId))
           throw forbidden('Branch is outside your token scope');
-        const body = await jsonBody(c, inventoryWasteSchema);
+        const body = c.req.valid('json');
         return c.json(
           await container.inventory.waste({
             orgId: actor.orgId,
@@ -1143,35 +1210,45 @@ export function createHonoApp(container: HonoContainer) {
       const actor = staffActor();
       return c.json(await container.recipes.ingredients(actor.orgId), 200);
     })
-    .put('/a/recipes/:itemId', requirePermission(container, 'menu.publish'), async (c) => {
-      const actor = staffActor();
-      const body = await jsonBody(c, putRecipeSchema);
-      return c.json(
-        await container.recipes.put({
-          orgId: actor.orgId,
-          staffId: actor.staffId,
-          menuItemId: uuidParam(c, 'itemId'),
-          dto: body,
-        }),
-        200,
-      );
-    })
+    .put(
+      '/a/recipes/:itemId',
+      requirePermission(container, 'menu.publish'),
+      json(putRecipeSchema),
+      async (c) => {
+        const actor = staffActor();
+        const body = c.req.valid('json');
+        return c.json(
+          await container.recipes.put({
+            orgId: actor.orgId,
+            staffId: actor.staffId,
+            menuItemId: uuidParam(c, 'itemId'),
+            dto: body,
+          }),
+          200,
+        );
+      },
+    )
     .get('/a/suppliers', requirePermission(container, 'reports.view.branch'), async (c) => {
       const actor = staffActor();
       return c.json(await container.procurement.suppliers(actor.orgId), 200);
     })
-    .post('/a/suppliers', requirePermission(container, 'inventory.adjust'), async (c) => {
-      const actor = staffActor();
-      const body = await jsonBody(c, createSupplierSchema);
-      return c.json(
-        await container.procurement.createSupplier({
-          orgId: actor.orgId,
-          staffId: actor.staffId,
-          dto: body,
-        }),
-        201,
-      );
-    })
+    .post(
+      '/a/suppliers',
+      requirePermission(container, 'inventory.adjust'),
+      json(createSupplierSchema),
+      async (c) => {
+        const actor = staffActor();
+        const body = c.req.valid('json');
+        return c.json(
+          await container.procurement.createSupplier({
+            orgId: actor.orgId,
+            staffId: actor.staffId,
+            dto: body,
+          }),
+          201,
+        );
+      },
+    )
     .get(
       '/a/branches/:id/purchase-orders',
       requirePermission(container, 'reports.view.branch'),
@@ -1186,12 +1263,13 @@ export function createHonoApp(container: HonoContainer) {
     .post(
       '/a/branches/:id/purchase-orders',
       requirePermission(container, 'inventory.adjust'),
+      json(createPurchaseOrderSchema),
       async (c) => {
         const actor = staffActor();
         const branchId = uuidParam(c, 'id');
         if (!actor.branchIds.includes(branchId))
           throw forbidden('Branch is outside your token scope');
-        const body = await jsonBody(c, createPurchaseOrderSchema);
+        const body = c.req.valid('json');
         return c.json(
           await container.procurement.createPurchaseOrder({
             orgId: actor.orgId,
@@ -1206,12 +1284,13 @@ export function createHonoApp(container: HonoContainer) {
     .post(
       '/a/branches/:id/purchase-orders/:poId/receive',
       requirePermission(container, 'inventory.adjust'),
+      json(receivePurchaseOrderSchema),
       async (c) => {
         const actor = staffActor();
         const branchId = uuidParam(c, 'id');
         if (!actor.branchIds.includes(branchId))
           throw forbidden('Branch is outside your token scope');
-        const body = await jsonBody(c, receivePurchaseOrderSchema);
+        const body = c.req.valid('json');
         return c.json(
           await container.procurement.receivePurchaseOrder({
             orgId: actor.orgId,
@@ -1241,35 +1320,47 @@ export function createHonoApp(container: HonoContainer) {
       const actor = staffActor();
       return c.json(await container.crm.detail(actor.orgId, uuidParam(c, 'id')), 200);
     })
-    .patch('/a/guests/:id', requirePermission(container, 'approvals.decide'), async (c) => {
-      const actor = staffActor();
-      const body = await jsonBody(c, guestUpdateSchema);
-      return c.json(
-        await container.crm.update({
-          orgId: actor.orgId,
-          staffId: actor.staffId,
-          guestId: uuidParam(c, 'id'),
-          ...(body.notes !== undefined ? { notes: body.notes } : {}),
-          ...(body.segment ? { segment: body.segment } : {}),
-          ...(body.consent_contact !== undefined ? { consent_contact: body.consent_contact } : {}),
-        }),
-        200,
-      );
-    })
-    .post('/a/guests/:id/loyalty', requirePermission(container, 'approvals.decide'), async (c) => {
-      const actor = staffActor();
-      const body = await jsonBody(c, loyaltyAdjustSchema);
-      return c.json(
-        await container.crm.adjustPoints({
-          orgId: actor.orgId,
-          staffId: actor.staffId,
-          guestId: uuidParam(c, 'id'),
-          delta: body.delta,
-          reason: body.reason,
-        }),
-        200,
-      );
-    })
+    .patch(
+      '/a/guests/:id',
+      requirePermission(container, 'approvals.decide'),
+      json(guestUpdateSchema),
+      async (c) => {
+        const actor = staffActor();
+        const body = c.req.valid('json');
+        return c.json(
+          await container.crm.update({
+            orgId: actor.orgId,
+            staffId: actor.staffId,
+            guestId: uuidParam(c, 'id'),
+            ...(body.notes !== undefined ? { notes: body.notes } : {}),
+            ...(body.segment ? { segment: body.segment } : {}),
+            ...(body.consent_contact !== undefined
+              ? { consent_contact: body.consent_contact }
+              : {}),
+          }),
+          200,
+        );
+      },
+    )
+    .post(
+      '/a/guests/:id/loyalty',
+      requirePermission(container, 'approvals.decide'),
+      json(loyaltyAdjustSchema),
+      async (c) => {
+        const actor = staffActor();
+        const body = c.req.valid('json');
+        return c.json(
+          await container.crm.adjustPoints({
+            orgId: actor.orgId,
+            staffId: actor.staffId,
+            guestId: uuidParam(c, 'id'),
+            delta: body.delta,
+            reason: body.reason,
+          }),
+          200,
+        );
+      },
+    )
     .post(
       '/a/guests/:id/export',
       requirePermission(container, 'reports.view.branch'),
@@ -1317,12 +1408,13 @@ export function createHonoApp(container: HonoContainer) {
     .post(
       '/a/branches/:id/reservations',
       requirePermission(container, 'reservations.edit'),
+      json(createReservationSchema),
       async (c) => {
         const actor = staffActor();
         const branchId = uuidParam(c, 'id');
         if (!actor.branchIds.includes(branchId))
           throw forbidden('Branch is outside your token scope');
-        const body = await jsonBody(c, createReservationSchema);
+        const body = c.req.valid('json');
         return c.json(
           await container.reservations.create({
             orgId: actor.orgId,
@@ -1337,12 +1429,13 @@ export function createHonoApp(container: HonoContainer) {
     .patch(
       '/a/branches/:id/reservations/:reservationId',
       requirePermission(container, 'reservations.edit'),
+      json(updateReservationSchema),
       async (c) => {
         const actor = staffActor();
         const branchId = uuidParam(c, 'id');
         if (!actor.branchIds.includes(branchId))
           throw forbidden('Branch is outside your token scope');
-        const body = await jsonBody(c, updateReservationSchema);
+        const body = c.req.valid('json');
         return c.json(
           await container.reservations.update({
             orgId: actor.orgId,
@@ -1416,12 +1509,13 @@ export function createHonoApp(container: HonoContainer) {
     .patch(
       '/a/branches/:id/reviews/:reviewId',
       requirePermission(container, 'approvals.decide'),
+      json(updateReviewSchema),
       async (c) => {
         const actor = staffActor();
         const branchId = uuidParam(c, 'id');
         if (!actor.branchIds.includes(branchId))
           throw forbidden('Branch is outside your token scope');
-        const body = await jsonBody(c, updateReviewSchema);
+        const body = c.req.valid('json');
         return c.json(
           await container.reviews.update({
             orgId: actor.orgId,
@@ -1458,22 +1552,27 @@ export function createHonoApp(container: HonoContainer) {
         );
       },
     )
-    .put('/a/branches/:id/schedule', requirePermission(container, 'floor.edit'), async (c) => {
-      const actor = staffActor();
-      const branchId = uuidParam(c, 'id');
-      if (!actor.branchIds.includes(branchId))
-        throw forbidden('Branch is outside your token scope');
-      const body = await jsonBody(c, putScheduleSchema);
-      return c.json(
-        await container.staffing.putSchedule({
-          orgId: actor.orgId,
-          branchId,
-          staffId: actor.staffId,
-          dto: body,
-        }),
-        200,
-      );
-    })
+    .put(
+      '/a/branches/:id/schedule',
+      requirePermission(container, 'floor.edit'),
+      json(putScheduleSchema),
+      async (c) => {
+        const actor = staffActor();
+        const branchId = uuidParam(c, 'id');
+        if (!actor.branchIds.includes(branchId))
+          throw forbidden('Branch is outside your token scope');
+        const body = c.req.valid('json');
+        return c.json(
+          await container.staffing.putSchedule({
+            orgId: actor.orgId,
+            branchId,
+            staffId: actor.staffId,
+            dto: body,
+          }),
+          200,
+        );
+      },
+    )
     .get(
       '/a/branches/:id/timeclock',
       requirePermission(container, 'reports.view.branch'),
@@ -1532,8 +1631,8 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .post('/i/cart/items', async (c) => {
-      const body = await jsonBody(c, cartAddSchema);
+    .post('/i/cart/items', json(cartAddSchema), async (c) => {
+      const body = c.req.valid('json');
       return c.json(
         await container.internalCart.addItem({
           guest_session_id: body.guest_session_id,
@@ -1545,8 +1644,8 @@ export function createHonoApp(container: HonoContainer) {
         201,
       );
     })
-    .patch('/i/cart/items/:lineId', async (c) => {
-      const body = await jsonBody(c, cartPatchSchema);
+    .patch('/i/cart/items/:lineId', json(cartPatchSchema), async (c) => {
+      const body = c.req.valid('json');
       return c.json(
         await container.internalCart.patchItem(uuidParam(c, 'lineId'), {
           guest_session_id: body.guest_session_id,
@@ -1565,8 +1664,8 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .post('/i/cart/filters', async (c) => {
-      const body = await jsonBody(c, cartFiltersSchema);
+    .post('/i/cart/filters', json(cartFiltersSchema), async (c) => {
+      const body = c.req.valid('json');
       return c.json(
         await container.internalCart.setFilters({
           guest_session_id: body.guest_session_id,
@@ -1595,8 +1694,8 @@ export function createHonoApp(container: HonoContainer) {
         200,
       );
     })
-    .post('/i/human-help', async (c) => {
-      const body = await jsonBody(c, humanHelpSchema);
+    .post('/i/human-help', json(humanHelpSchema), async (c) => {
+      const body = c.req.valid('json');
       return c.json(
         await container.internalCart.humanHelp({
           guest_session_id: body.guest_session_id,
@@ -1605,8 +1704,8 @@ export function createHonoApp(container: HonoContainer) {
         201,
       );
     })
-    .post('/i/cart/checkout', async (c) => {
-      const body = await jsonBody(c, cartCheckoutSchema);
+    .post('/i/cart/checkout', json(cartCheckoutSchema), async (c) => {
+      const body = c.req.valid('json');
       return c.json(
         await container.internalCart.checkout({
           guest_session_id: body.guest_session_id,
