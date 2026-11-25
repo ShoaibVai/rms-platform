@@ -2,6 +2,8 @@ import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { EventType } from '@rms/shared-types';
 import { eventPayloadSchemas } from '@rms/shared-types';
+import { outboxEvents } from '@rms/db/drizzle';
+import type { Transaction } from '@rms/db/drizzle';
 import { badRequest } from '../platform/problems.js';
 
 export interface OutboxInput<K extends EventType = EventType> {
@@ -22,6 +24,43 @@ export interface OutboxInput<K extends EventType = EventType> {
 @Injectable()
 export class OutboxService {
   async append(tx: Prisma.TransactionClient, input: OutboxInput): Promise<bigint> {
+    const parsed = this.validate(input);
+
+    const row = await tx.outboxEvent.create({
+      data: {
+        branchId: input.branchId,
+        aggregateType: input.aggregateType,
+        aggregateId: input.aggregateId,
+        eventType: input.eventType,
+        payload: parsed as Prisma.InputJsonValue,
+      },
+      select: { id: true },
+    });
+
+    return row.id;
+  }
+
+  /**
+   * Drizzle transaction variant (ADR-011): same validation and atomicity, so a
+   * ported module never needs the Prisma client just to emit an event.
+   */
+  async appendDrizzle(tx: Transaction, input: OutboxInput): Promise<bigint> {
+    const parsed = this.validate(input);
+    const [row] = await tx
+      .insert(outboxEvents)
+      .values({
+        branchId: input.branchId,
+        aggregateType: input.aggregateType,
+        aggregateId: input.aggregateId,
+        eventType: input.eventType,
+        payload: parsed,
+      })
+      .returning({ id: outboxEvents.id });
+    if (!row) throw new Error('outbox insert returned no row');
+    return BigInt(row.id);
+  }
+
+  private validate(input: OutboxInput): unknown {
     const schema = eventPayloadSchemas[input.eventType];
     const parsed = schema.safeParse(input.payload);
     if (!parsed.success) {
@@ -33,19 +72,7 @@ export class OutboxService {
         })),
       });
     }
-
-    const row = await tx.outboxEvent.create({
-      data: {
-        branchId: input.branchId,
-        aggregateType: input.aggregateType,
-        aggregateId: input.aggregateId,
-        eventType: input.eventType,
-        payload: parsed.data as Prisma.InputJsonValue,
-      },
-      select: { id: true },
-    });
-
-    return row.id;
+    return parsed.data;
   }
 }
 
