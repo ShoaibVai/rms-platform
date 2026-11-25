@@ -22,7 +22,9 @@ export async function withTenant<T>(
   fn: (tx: Transaction) => Promise<T>,
 ): Promise<T> {
   if (!context.orgId) throw new Error('tenant orgId is required');
-  if (context.branchIds.length === 0) throw new Error('tenant branchIds are required');
+  // An empty branch list is a valid *org-scoped* transaction: catalog tables
+  // (guests, menu, settings) are protected by `rms.org_id`, while branch tables
+  // see nothing. Never omit the setting itself — RLS must fail closed.
 
   return db.transaction(async (tx) => {
     await tx.execute(sql`

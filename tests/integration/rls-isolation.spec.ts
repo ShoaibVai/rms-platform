@@ -2,6 +2,14 @@ import 'dotenv/config';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Client } from 'pg';
+import {
+  closeDatabase,
+  createDatabase,
+  orders,
+  organizations,
+  withTenant,
+} from '../../packages/db/src/drizzle.js';
+import type { DatabaseClient } from '../../packages/db/src/drizzle.js';
 
 /**
  * Proves the ADR-004 claim: a forged/incorrect branch context cannot read or
@@ -26,6 +34,7 @@ const orderB = randomUUID();
 describe.skipIf(!enabled)('RLS branch isolation (ADR-004)', () => {
   let owner: Client;
   let app: Client;
+  let db: DatabaseClient;
 
   beforeAll(async () => {
     owner = new Client({ connectionString: ownerUrl });
@@ -47,6 +56,8 @@ describe.skipIf(!enabled)('RLS branch isolation (ADR-004)', () => {
 
     app = new Client({ connectionString: appUrl });
     await app.connect();
+
+    db = createDatabase({ connectionString: appUrl, max: 2, applicationName: 'rms-rls-test' });
   });
 
   afterAll(async () => {
@@ -56,6 +67,7 @@ describe.skipIf(!enabled)('RLS branch isolation (ADR-004)', () => {
       await owner.query(`DELETE FROM organizations WHERE id = ANY($1::uuid[])`, [[orgA, orgB]]);
       await owner.end();
     }
+    if (db) await closeDatabase(db);
     if (app) await app.end();
   });
 
@@ -117,5 +129,29 @@ describe.skipIf(!enabled)('RLS branch isolation (ADR-004)', () => {
         );
       }),
     ).rejects.toMatchObject({ code: '42501' });
+  });
+
+  it('applies the same isolation through Drizzle withTenant()', async () => {
+    const rows = await withTenant(db, { orgId: orgA, branchIds: [branchA] }, (tx) =>
+      tx.select({ id: orders.id }).from(orders),
+    );
+    expect(rows.map((row) => row.id)).toEqual([orderA]);
+
+    const foreign = await withTenant(db, { orgId: orgB, branchIds: [branchB] }, (tx) =>
+      tx.select({ id: orders.id }).from(orders),
+    );
+    expect(foreign.map((row) => row.id)).toEqual([orderB]);
+  });
+
+  it('allows an org-scoped transaction with no branches (fail-closed for branch tables)', async () => {
+    const orgRows = await withTenant(db, { orgId: orgA, branchIds: [] }, (tx) =>
+      tx.select({ id: organizations.id }).from(organizations),
+    );
+    expect(orgRows.map((row) => row.id)).toEqual([orgA]);
+
+    const branchRows = await withTenant(db, { orgId: orgA, branchIds: [] }, (tx) =>
+      tx.select({ id: orders.id }).from(orders),
+    );
+    expect(branchRows).toEqual([]);
   });
 });
