@@ -8,6 +8,7 @@ import { RateLimitService } from '../platform/rate-limit.service.js';
 import { AuthService } from './auth.service.js';
 import type { StaffSession } from './auth.service.js';
 import { LoginDto, RefreshDto } from './dto/auth.dto.js';
+import { AppConfig } from '../config/app-config.service.js';
 
 @Controller('s')
 @Surface('staff')
@@ -15,6 +16,7 @@ export class AuthController {
   constructor(
     private readonly auth: AuthService,
     private readonly rateLimits: RateLimitService,
+    private readonly config: AppConfig,
   ) {}
 
   /** TEC-09: 5 attempts/min/IP + argon2id verification. */
@@ -22,7 +24,11 @@ export class AuthController {
   @Post('auth/login')
   @HttpCode(200)
   async login(@Body() dto: LoginDto, @Ip() ip: string): Promise<StaffSession> {
-    const limit = await this.rateLimits.consume(`login:${ip}:${dto.email.toLowerCase()}`, 5, 60);
+    const limit = await this.rateLimits.consume(
+      `login:${ip}:${dto.email.toLowerCase()}`,
+      this.config.env.LOGIN_RATE_LIMIT_PER_MIN,
+      60,
+    );
     if (!limit.allowed) throw rateLimited(limit.retryAfterSeconds);
     return this.auth.login(dto.email, dto.password);
   }

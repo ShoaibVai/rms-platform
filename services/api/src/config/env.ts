@@ -24,6 +24,7 @@ export const envSchema = z.object({
   REFRESH_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().default(1_209_600),
   IDEMPOTENCY_TTL_SECONDS: z.coerce.number().int().positive().default(86_400),
   GUEST_RATE_LIMIT_PER_MIN: z.coerce.number().int().positive().default(60),
+  /** Login attempts per minute per IP+email (TEC-09). Lowered for tests via env only. */
   LOGIN_RATE_LIMIT_PER_MIN: z.coerce.number().int().positive().default(5),
   /** Phase 3: the worker owns the relay; this is a rollback switch only. */
   OUTBOX_RELAY_IN_API: booleanString.default('false'),

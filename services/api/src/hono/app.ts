@@ -545,7 +545,7 @@ export function createHonoApp(container: HonoContainer) {
       const ip = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown';
       const limit = await container.rateLimits.consume(
         `login:${ip}:${body.email.toLowerCase()}`,
-        5,
+        container.config.env.LOGIN_RATE_LIMIT_PER_MIN,
         60,
       );
       if (!limit.allowed) throw rateLimited(limit.retryAfterSeconds);

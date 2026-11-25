@@ -25,6 +25,8 @@ const servers = staging
           // The worker is not part of the E2E stack; let the api relay so the
           // outbox → stream → socket path is exercised end to end.
           OUTBOX_RELAY_IN_API: 'true',
+          // Specs sign in repeatedly as the seeded demo staff.
+          LOGIN_RATE_LIMIT_PER_MIN: '1000',
         } as Record<string, string>,
       },
       {
