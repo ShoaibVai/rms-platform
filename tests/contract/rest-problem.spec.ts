@@ -21,6 +21,24 @@ describe('REST problem+json contract (RFC 9457)', () => {
     expect(PROBLEM_CONTENT_TYPE).toBe('application/problem+json');
   });
 
+  it('carries the offending line ids on the sold-out conflict (UI-18)', () => {
+    const lineId = '00000000-0000-4000-8000-000000000021';
+    const problem = {
+      type: 'https://rms.example/errors/sold-out',
+      title: 'Item no longer available',
+      status: 409,
+      detail: "Beef Biryani was just 86'd",
+      suggestions: ['00000000-0000-4000-8000-000000000006'],
+      sold_out_line_ids: [lineId],
+    };
+
+    expect(soldOutProblemSchema.parse(problem).sold_out_line_ids).toEqual([lineId]);
+    // The extension is additive: a client that omits it still parses (empty list).
+    expect(
+      soldOutProblemSchema.parse({ ...problem, sold_out_line_ids: undefined }).sold_out_line_ids,
+    ).toEqual([]);
+  });
+
   it('requires an absolute type URI and a 4xx/5xx status', () => {
     expect(
       problemDetailsSchema.safeParse({

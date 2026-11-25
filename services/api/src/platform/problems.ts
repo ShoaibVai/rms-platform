@@ -86,9 +86,16 @@ export function conflict(
   return new ProblemException({ type: typeUri(slug), title, status: 409, detail, ...extension });
 }
 
-/** UI-18: sold-out conflict carries replacement suggestions. */
-export function soldOut(detail: string, suggestions: string[]): ProblemException {
-  return conflict('sold-out', 'Item no longer available', detail, { suggestions });
+/** UI-18: sold-out conflict carries replacement suggestions and the bad lines. */
+export function soldOut(
+  detail: string,
+  suggestions: string[],
+  soldOutLineIds: string[] = [],
+): ProblemException {
+  return conflict('sold-out', 'Item no longer available', detail, {
+    suggestions,
+    sold_out_line_ids: soldOutLineIds,
+  });
 }
 
 export function requestInProgress(): ProblemException {

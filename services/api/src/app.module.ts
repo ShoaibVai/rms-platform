@@ -1,6 +1,7 @@
 import { MiddlewareConsumer, Module } from '@nestjs/common';
 import type { NestModule } from '@nestjs/common';
 import { AuthModule } from './auth/auth.module.js';
+import { CartModule } from './cart/cart.module.js';
 import { CrmModule } from './crm/crm.module.js';
 import { FloorModule } from './floor/floor.module.js';
 import { InternalModule } from './internal/internal.module.js';
@@ -35,6 +36,7 @@ import { RequestContextMiddleware } from './platform/request-context.middleware.
     ProcurementModule,
     OrderingModule,
     KdsModule,
+    CartModule,
     PaymentsModule,
     ReservationsModule,
     ReportsModule,

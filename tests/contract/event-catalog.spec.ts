@@ -8,8 +8,8 @@ import {
 import { EVENT_SAMPLES, SAMPLE_ENVELOPE } from './fixtures/event-samples.js';
 
 describe('event catalog contract', () => {
-  it('declares exactly the 31 catalog events, unique', () => {
-    expect(EVENT_TYPES).toHaveLength(31);
+  it('declares exactly the 33 catalog events, unique', () => {
+    expect(EVENT_TYPES).toHaveLength(33);
     expect(new Set(EVENT_TYPES).size).toBe(EVENT_TYPES.length);
   });
 

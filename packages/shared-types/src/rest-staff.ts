@@ -7,6 +7,8 @@ import {
   orderChannelSchema,
   orderItemStatusSchema,
   prepStationSchema,
+  printJobKindSchema,
+  printJobStatusSchema,
   tableStatusSchema,
 } from './events.js';
 import { createOrderResponseSchema, orderLineInputSchema } from './rest.js';
@@ -121,9 +123,33 @@ export type KdsRecallRequest = z.infer<typeof kdsRecallRequestSchema>;
 export const kdsReprintResponseSchema = z.object({
   order_id: uuidSchema,
   status: z.enum(['queued', 'printed', 'failed']),
-  print_log_id: uuidSchema,
+  /** `print_jobs.id` (ADR-014). Replaces the former random `print_log_id`. */
+  print_job_id: uuidSchema,
 });
 export type KdsReprintResponse = z.infer<typeof kdsReprintResponseSchema>;
+
+/** OPS-09 / UI-25 print ledger row (ADR-014). The worker owns the transitions. */
+export const printJobSchema = z.object({
+  id: uuidSchema,
+  branch_id: uuidSchema,
+  order_id: uuidSchema.nullable(),
+  kind: printJobKindSchema,
+  station: prepStationSchema.nullable(),
+  status: printJobStatusSchema,
+  attempts: z.number().int().nonnegative(),
+  printer_target: z.string().nullable(),
+  requested_by: uuidSchema.nullable(),
+  last_error: z.string().nullable(),
+  created_at: isoDateTimeSchema,
+  printed_at: isoDateTimeSchema.nullable(),
+});
+export type PrintJob = z.infer<typeof printJobSchema>;
+
+export const printJobsResponseSchema = z.object({
+  branch_id: uuidSchema,
+  jobs: z.array(printJobSchema),
+});
+export type PrintJobsResponse = z.infer<typeof printJobsResponseSchema>;
 
 // ---- Floor, tables, shifts (MGT-04, OPS-08) -------------------------------
 export const floorTableSchema = z.object({

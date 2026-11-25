@@ -47,11 +47,11 @@ export class InternalClient {
     private readonly serviceToken: string,
   ) {}
 
-  private async request<T>(
-    schema: z.ZodType<T>,
+  private async request<S extends z.ZodTypeAny>(
+    schema: S,
     path: string,
     options: { method?: string; body?: unknown } = {},
-  ): Promise<T> {
+  ): Promise<z.output<S>> {
     const response = await fetch(`${this.baseUrl}${path}`, {
       method: options.method ?? 'GET',
       headers: {

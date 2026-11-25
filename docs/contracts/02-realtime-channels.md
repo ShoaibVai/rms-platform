@@ -6,7 +6,7 @@ One Socket.IO server inside `api`; Redis adapter lets any replica emit to any co
 
 | Namespace | Who connects | Rooms joined | Spec |
 |---|---|---|---|
-| `/guest` | Guest PWA (guest token) | `menu:{branchId}` — live menu deltas; `order:{orderId}` — order tracking; `table:{tableId}` — help-request acks | CUS-02, 06, 09 |
+| `/guest` | Guest PWA (guest token) | `menu:{branchId}` — live menu deltas; `order:{orderId}` — order tracking; `table:{tableId}` — help-request acks and `cart.updated` | CUS-02, 06, 09 |
 | `/staff` | Staff PWA (JWT) | `branch:{branchId}` — floor + orders; `help:{branchId}` — human-help alerts; `approvals:{branchId}` | OPS-05, 07 |
 | `/kds` | KDS App (JWT, device profile) | `kds:{branchId}` — all routed tickets; `station:{branchId}:{station}` — station view | OPS-02, 03 |
 | `/admin` | Admin Web (JWT ≥ manager) | `branch:{branchId}` — KPI/floor/KDS widget feed | MGT-01 |
@@ -83,6 +83,28 @@ Staff PWA shows a toast + optional audible alert; ack via REST closes the loop.
 { "covers_today": 142, "avg_ticket": "980.00", "open_tables": 6,
   "kds_load": { "grill": 4, "fry": 2, "cold": 1 }, "sales_today": "139160.00" }
 ```
+
+### `cart.updated` → rooms `table:{tableId}`, `branch:{branchId}` (ADR-013, UI-10/13)
+```json
+{ "cart_id": "uuid-cart", "guest_session_id": "uuid-guest-session",
+  "table_id": "uuid-tbl", "version": 3, "status": "open",
+  "items": [ { "line_id": "uuid-line", "menu_item_id": "uuid-item",
+               "name": "Beef Biryani", "qty": 2, "unit_price": "480.00",
+               "modifiers": [], "notes": "one without onion" } ],
+  "totals": { "subtotal": "1000.00", "tax": "50.00", "service_charge": "100.00",
+              "discount": "0.00", "total": "1150.00" },
+  "filters": { "allergens": ["peanuts"] }, "allergy_flags": ["peanuts"],
+  "updated_at": "2026-11-22T12:33:41Z" }
+```
+The full snapshot is pushed on every tap or voice tool (never a delta): clients apply it
+only when `version` is greater than the last they saw, which is what keeps a phone and
+the voice agent in step. `voice-gateway-cart` turns the same event into a `cart.delta`
+WS frame for the active session.
+
+### `print.requested` → **no client room** (ADR-014)
+The payload (`print_job_id, order_id, kind, station, requested_by, requested_at`) is a
+command for `worker-kot-print`, not a UI delta. The KDS reads printer state from
+`GET /a/branches/{id}/print-jobs`; the event never enters `targetsForEvent`.
 
 ## 4. Delivery guarantees
 

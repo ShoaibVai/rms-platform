@@ -23,6 +23,9 @@ export function targetsForEvent(
   payload: unknown,
 ): RoomTarget[] {
   if (!branchId) return [];
+  // ADR-014: `print.requested` is a command for `worker-kot-print`, not a UI
+  // delta, so it is deliberately unclassified (documented "no client room").
+  if (type === 'print.requested') return [];
   const body = (payload ?? {}) as Record<string, unknown>;
   const orderId = typeof body.order_id === 'string' ? body.order_id : null;
   const tableId = typeof body.table_id === 'string' ? body.table_id : null;
@@ -54,6 +57,12 @@ export function targetsForEvent(
     case 'order.closed':
       branchRooms();
       if (orderId) add(GUEST_NAMESPACE, rooms.guestOrder(orderId));
+      break;
+    case 'cart.updated':
+      // ADR-013 §4: the guest table room converges tap and voice, and staff see
+      // the live cart on the floor/table detail.
+      branchRooms();
+      if (tableId) add(GUEST_NAMESPACE, rooms.guestTable(tableId));
       break;
     case 'item.sold_out':
     case 'item.restored':

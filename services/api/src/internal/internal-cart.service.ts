@@ -1,12 +1,12 @@
-import { randomUUID } from 'node:crypto';
 import { Inject, Injectable } from '@nestjs/common';
-import { Decimal, money, sql } from '@rms/db/drizzle';
 import { Redis } from 'ioredis';
+import { sql } from '@rms/db/drizzle';
 import { z } from 'zod';
 import { REDIS } from '../config/tokens.js';
-import { computeTotalsFromRows } from '../ordering/ordering.service.js';
-import { MenuService } from '../menu/menu.service.js';
+import { CartService } from '../cart/cart.service.js';
+import type { CartScope } from '../cart/cart.service.js';
 import { OrderingService } from '../ordering/ordering.service.js';
+import { MenuService } from '../menu/menu.service.js';
 import { TenantService } from '../platform/tenant.service.js';
 import { notFound } from '../platform/problems.js';
 import type {
@@ -15,8 +15,6 @@ import type {
   CartFiltersDto,
   CartPatchItemDto,
 } from './dto/internal.dto.js';
-
-const CART_TTL_SECONDS = 4 * 60 * 60;
 
 const sessionLookupSchema = z.object({
   session_id: z.string().uuid(),
@@ -31,6 +29,10 @@ const sessionLookupSchema = z.object({
   service_charge_rate: z.coerce.string(),
 });
 
+const filtersSchema = z.object({
+  allergens: z.array(z.string()).optional(),
+});
+
 export interface InternalSession {
   sessionId: string;
   orgId: string;
@@ -42,30 +44,20 @@ export interface InternalSession {
   serviceChargeRate: string;
 }
 
-export interface CartLine {
-  line_id: string;
-  menu_item_id: string;
-  name: string;
-  qty: number;
-  unit_price: string;
-  modifiers: Array<{ id: string; name: string; price_delta: string }>;
-  notes: string | null;
-}
-
-interface StoredCart {
-  items: CartLine[];
-  filters: Record<string, unknown>;
-}
-
 /**
- * Internal surface (/i) for voice-gateway and workers (ADR-005). The cart is a
- * pre-order draft keyed by guest session in Redis; checkout converts it to a real
- * `orders` row with `channel: voice`. No database access from the gateway.
+ * Internal surface (/i) for voice-gateway and workers (ADR-005).
+ *
+ * Since ADR-013 the cart is **the same durable draft** the guest taps write to:
+ * every `/i/cart*` mutation delegates to `CartService`, so a voice tool and a
+ * visual tap converge on one Postgres row and one `cart.updated` event. The key
+ * `rms:cart:{sessionId}` is only deleted on checkout to drain pre-cutover state;
+ * it is never read as an authority.
  */
 @Injectable()
 export class InternalCartService {
   constructor(
     @Inject(REDIS) private readonly redis: Redis,
+    private readonly cart: CartService,
     private readonly menu: MenuService,
     private readonly ordering: OrderingService,
     private readonly tenant: TenantService,
@@ -90,105 +82,54 @@ export class InternalCartService {
     };
   }
 
-  async getCart(sessionId: string): Promise<Record<string, unknown>> {
-    const session = await this.resolveSession(sessionId);
-    const cart = await this.readCart(sessionId);
-    return this.cartResponse(session, cart);
+  async getCart(sessionId: string): Promise<unknown> {
+    return this.cart.getCart(await this.scopeFor(sessionId));
   }
 
-  async addItem(dto: CartAddItemDto): Promise<Record<string, unknown>> {
-    const session = await this.resolveSession(dto.guest_session_id);
-    const resolved = await this.tenant.drizzleTransactionFor(
-      { orgId: session.orgId, branchIds: [session.branchId] },
-      (tx) =>
-        this.menu.resolveForOrder(tx, session.orgId, session.branchId, [
-          {
-            menu_item_id: dto.menu_item_id,
-            qty: dto.qty,
-            modifier_ids: dto.modifier_ids ?? [],
-            notes: dto.notes ?? null,
-          },
-        ]),
-    );
-    const line = resolved[0];
-    if (!line) throw notFound('Menu item not found');
-
-    const cart = await this.readCart(session.sessionId);
-    const signature = JSON.stringify([
-      line.menuItemId,
-      line.notes,
-      line.modifiers.map((m) => m.id).sort(),
-    ]);
-    const existing = cart.items.find(
-      (item) =>
-        JSON.stringify([item.menu_item_id, item.notes, item.modifiers.map((m) => m.id).sort()]) ===
-        signature,
-    );
-
-    if (existing) {
-      existing.qty += line.qty;
-    } else {
-      cart.items.push({
-        line_id: randomUUID(),
-        menu_item_id: line.menuItemId,
-        name: line.nameSnapshot,
-        qty: line.qty,
-        unit_price: money(line.unitPrice),
-        modifiers: line.modifiers.map((modifier) => ({
-          id: modifier.id,
-          name: modifier.name,
-          price_delta: money(modifier.priceDelta),
-        })),
-        notes: line.notes,
-      });
-    }
-
-    await this.writeCart(session.sessionId, cart);
-    return this.cartResponse(session, cart);
+  async addItem(dto: CartAddItemDto): Promise<unknown> {
+    const scope = await this.scopeFor(dto.guest_session_id);
+    return this.cart.addItem(scope, {
+      menu_item_id: dto.menu_item_id,
+      qty: dto.qty,
+      modifier_ids: dto.modifier_ids,
+      notes: dto.notes,
+    });
   }
 
-  async patchItem(lineId: string, dto: CartPatchItemDto): Promise<Record<string, unknown>> {
-    const session = await this.resolveSession(dto.guest_session_id);
-    const cart = await this.readCart(session.sessionId);
-    const line = cart.items.find((item) => item.line_id === lineId);
-    if (!line) throw notFound('Cart line not found');
-
-    if (dto.qty !== undefined) line.qty = dto.qty;
-    if (dto.notes !== undefined) line.notes = dto.notes;
-
-    await this.writeCart(session.sessionId, cart);
-    return this.cartResponse(session, cart);
+  async patchItem(lineId: string, dto: CartPatchItemDto): Promise<unknown> {
+    const scope = await this.scopeFor(dto.guest_session_id);
+    return this.cart.patchItem(scope, lineId, { qty: dto.qty, notes: dto.notes });
   }
 
-  async removeItem(lineId: string, sessionId: string): Promise<Record<string, unknown>> {
-    const session = await this.resolveSession(sessionId);
-    const cart = await this.readCart(session.sessionId);
-    cart.items = cart.items.filter((item) => item.line_id !== lineId);
-    await this.writeCart(session.sessionId, cart);
-    return this.cartResponse(session, cart);
+  async removeItem(lineId: string, sessionId: string): Promise<unknown> {
+    return this.cart.removeItem(await this.scopeFor(sessionId), lineId);
   }
 
+  /**
+   * The gateway sends `{ allergens }` (UI-13). Anything else in the legacy
+   * free-form `filters` object is ignored: the schema has one filter dimension.
+   */
   async setFilters(
     dto: CartFiltersDto,
-  ): Promise<{ guest_session_id: string; filters: Record<string, unknown> }> {
-    const session = await this.resolveSession(dto.guest_session_id);
-    const cart = await this.readCart(session.sessionId);
-    cart.filters = dto.filters;
-    await this.writeCart(session.sessionId, cart);
-    return { guest_session_id: session.sessionId, filters: cart.filters };
+  ): Promise<{ guest_session_id: string; filters: { allergens: string[] } }> {
+    const scope = await this.scopeFor(dto.guest_session_id);
+    const parsed = filtersSchema.safeParse(dto.filters);
+    const allergens = parsed.success ? (parsed.data.allergens ?? []) : [];
+    const cart = await this.cart.setFilters(scope, { allergens });
+    return { guest_session_id: scope.guestSessionId, filters: cart.filters };
   }
 
-  async search(sessionId: string, query: string): Promise<Record<string, unknown>> {
+  async search(sessionId: string, query: string): Promise<unknown> {
     const session = await this.resolveSession(sessionId);
     return this.menu.search(session.orgId, session.branchId, query);
   }
 
-  async suggestions(sessionId: string): Promise<Record<string, unknown>> {
+  async suggestions(sessionId: string): Promise<unknown> {
     const session = await this.resolveSession(sessionId);
     return this.menu.getSuggestions(session.orgId, session.branchId);
   }
 
-  async itemDetail(sessionId: string, itemId: string): Promise<Record<string, unknown>> {
+  async itemDetail(sessionId: string, itemId: string): Promise<unknown> {
     const session = await this.resolveSession(sessionId);
     return this.menu.getItem(itemId, session.orgId, session.branchId);
   }
@@ -222,53 +163,22 @@ export class InternalCartService {
       },
     });
 
+    // Drain any pre-ADR-013 Redis draft for this session; Postgres is the truth.
     await this.redis.del(this.cartKey(session.sessionId));
     return order;
   }
 
+  private async scopeFor(sessionId: string): Promise<CartScope> {
+    const session = await this.resolveSession(sessionId);
+    return {
+      orgId: session.orgId,
+      branchId: session.branchId,
+      guestSessionId: session.sessionId,
+      tableId: session.tableId,
+    };
+  }
+
   private cartKey(sessionId: string): string {
     return `rms:cart:${sessionId}`;
-  }
-
-  private async readCart(sessionId: string): Promise<StoredCart> {
-    const raw = await this.redis.get(this.cartKey(sessionId));
-    if (!raw) return { items: [], filters: {} };
-    try {
-      const parsed = JSON.parse(raw) as StoredCart;
-      return {
-        items: Array.isArray(parsed.items) ? parsed.items : [],
-        filters: parsed.filters && typeof parsed.filters === 'object' ? parsed.filters : {},
-      };
-    } catch {
-      return { items: [], filters: {} };
-    }
-  }
-
-  private async writeCart(sessionId: string, cart: StoredCart): Promise<void> {
-    await this.redis.set(this.cartKey(sessionId), JSON.stringify(cart), 'EX', CART_TTL_SECONDS);
-  }
-
-  private cartResponse(session: InternalSession, cart: StoredCart): Record<string, unknown> {
-    const totals = computeTotalsFromRows(
-      cart.items.map((item) => ({
-        unitPriceSnapshot: new Decimal(item.unit_price),
-        qty: item.qty,
-      })),
-      new Decimal(session.taxRate),
-      new Decimal(session.serviceChargeRate),
-    );
-
-    return {
-      guest_session_id: session.sessionId,
-      items: cart.items,
-      totals: {
-        subtotal: money(totals.subtotal),
-        tax: money(totals.tax),
-        service_charge: money(totals.service),
-        discount: money(totals.discount),
-        total: money(totals.total),
-      },
-      filters: cart.filters,
-    };
   }
 }

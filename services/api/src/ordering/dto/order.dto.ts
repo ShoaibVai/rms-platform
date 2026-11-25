@@ -13,6 +13,11 @@ import {
 } from 'class-validator';
 
 export class OrderLineDto {
+  /** Client line reference (cart line / offline PWA line) for `sold_out_line_ids`. */
+  @IsOptional()
+  @IsUUID()
+  line_id?: string;
+
   @IsUUID()
   menu_item_id!: string;
 

@@ -148,60 +148,77 @@ export class OrderingService {
   }): Promise<{ order: OrderSummary; order_events_cursor: number }> {
     return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: [input.branchId] },
-      async (tx) => {
-        const branch = await this.tenancy.orderContext(tx, input.orgId, input.branchId);
-
-        const lines = await this.menu.resolveForOrder(
-          tx,
-          input.orgId,
-          input.branchId,
-          this.toLineInputs(input.dto.items),
-        );
-
-        const order = await this.persistOrder(tx, {
-          orgId: input.orgId,
-          branchId: input.branchId,
-          tableId: input.tableId,
-          guestSessionId: input.guestSessionId,
-          serverStaffId: null,
-          channel: input.channel ?? 'qr',
-          actorType: input.channel === 'voice' ? 'voice_agent' : 'guest',
-          actorId: input.guestSessionId,
-          lines,
-          allergyFlags: input.dto.allergy_flags ?? [],
-          branch,
-        });
-
-        if (input.tableId) {
-          await this.floor.markOccupied(tx, {
-            branchId: input.branchId,
-            tableId: input.tableId,
-            orderId: order.row.id,
-          });
-        }
-
-        const cursor = await this.outbox.appendDrizzle(tx, {
-          aggregateType: 'order',
-          aggregateId: order.row.id,
-          eventType: 'order.placed',
-          branchId: input.branchId,
-          payload: this.placedPayload(order.row),
-        });
-
-        await this.audit.recordDrizzle(tx, {
-          orgId: input.orgId,
-          branchId: input.branchId,
-          actorId: null,
-          actorRole: 'guest',
-          action: 'order.placed',
-          entity: 'orders',
-          entityId: order.row.id,
-          after: { order_no: order.row.orderNo, total: money(order.row.total) },
-        });
-
-        return { order: this.toSummary(order.row), order_events_cursor: eventCursor(cursor) };
-      },
+      (tx) => this.createGuestOrderInTx(tx, input),
     );
+  }
+
+  /**
+   * Same write, on a caller-owned transaction (ADR-013 checkout): the durable
+   * cart validates `cart_version`, converts the draft and writes the order in one
+   * transaction, so a stale submit cannot lose tapped items.
+   */
+  async createGuestOrderInTx(
+    tx: Transaction,
+    input: {
+      orgId: string;
+      branchId: string;
+      guestSessionId: string;
+      tableId: string | null;
+      dto: CreateOrderDto;
+      channel?: 'qr' | 'voice';
+    },
+  ): Promise<{ order: OrderSummary; order_events_cursor: number }> {
+    const branch = await this.tenancy.orderContext(tx, input.orgId, input.branchId);
+
+    const lines = await this.menu.resolveForOrder(
+      tx,
+      input.orgId,
+      input.branchId,
+      this.toLineInputs(input.dto.items),
+    );
+
+    const order = await this.persistOrder(tx, {
+      orgId: input.orgId,
+      branchId: input.branchId,
+      tableId: input.tableId,
+      guestSessionId: input.guestSessionId,
+      serverStaffId: null,
+      channel: input.channel ?? 'qr',
+      actorType: input.channel === 'voice' ? 'voice_agent' : 'guest',
+      actorId: input.guestSessionId,
+      lines,
+      allergyFlags: input.dto.allergy_flags ?? [],
+      branch,
+    });
+
+    if (input.tableId) {
+      await this.floor.markOccupied(tx, {
+        branchId: input.branchId,
+        tableId: input.tableId,
+        orderId: order.row.id,
+      });
+    }
+
+    const cursor = await this.outbox.appendDrizzle(tx, {
+      aggregateType: 'order',
+      aggregateId: order.row.id,
+      eventType: 'order.placed',
+      branchId: input.branchId,
+      payload: this.placedPayload(order.row),
+    });
+
+    await this.audit.recordDrizzle(tx, {
+      orgId: input.orgId,
+      branchId: input.branchId,
+      actorId: null,
+      actorRole: 'guest',
+      action: 'order.placed',
+      entity: 'orders',
+      entityId: order.row.id,
+      after: { order_no: order.row.orderNo, total: money(order.row.total) },
+    });
+
+    return { order: this.toSummary(order.row), order_events_cursor: eventCursor(cursor) };
   }
 
   async getGuestOrder(
@@ -1558,12 +1575,14 @@ export class OrderingService {
     qty: number;
     modifier_ids: string[];
     notes?: string | null;
+    line_id?: string | null;
   }> {
     return items.map((item) => ({
       menu_item_id: item.menu_item_id,
       qty: item.qty,
       modifier_ids: item.modifier_ids ?? [],
       notes: item.notes ?? null,
+      line_id: item.line_id ?? null,
     }));
   }
 

@@ -79,6 +79,8 @@ export interface OrderLineInput {
   qty: number;
   modifier_ids: string[];
   notes?: string | null;
+  /** Client line reference echoed in `sold_out_line_ids` (UI-18). */
+  line_id?: string | null;
 }
 
 interface ModifierJoinRow {
@@ -387,15 +389,37 @@ export class MenuService {
     const rows = await this.withRelations(tx, branchId, itemRows);
     const byId = new Map(rows.map((row) => [row.id, row]));
 
+    // Validate availability for the whole submission first: the conflict must
+    // name every unavailable line (UI-18), not just the first one we hit.
+    for (const line of lines) {
+      if (!byId.has(line.menu_item_id)) throw notFound('Menu item not found');
+    }
+    const unavailable = lines.filter((line) => {
+      const row = byId.get(line.menu_item_id);
+      return row !== undefined && !this.evaluate(row).isAvailable;
+    });
+    if (unavailable.length > 0) {
+      const first = byId.get(unavailable[0]?.menu_item_id ?? '');
+      if (first) {
+        const suggestions = await this.suggestAlternatives(
+          tx,
+          branchId,
+          first.categoryId,
+          first.id,
+        );
+        throw soldOut(
+          `${first.nameI18n.en ?? first.slug} was just 86'd`,
+          suggestions,
+          unavailable.flatMap((line) => (line.line_id ? [line.line_id] : [])),
+        );
+      }
+    }
+
     const resolved: ResolvedOrderLine[] = [];
     for (const line of lines) {
       const row = byId.get(line.menu_item_id);
       if (!row) throw notFound('Menu item not found');
       const effective = this.evaluate(row);
-      if (!effective.isAvailable) {
-        const suggestions = await this.suggestAlternatives(tx, branchId, row.categoryId, row.id);
-        throw soldOut(`${row.nameI18n.en ?? row.slug} was just 86'd`, suggestions);
-      }
 
       const selected = new Set(line.modifier_ids);
       const chosenModifiers: ResolvedOrderLine['modifiers'] = [];

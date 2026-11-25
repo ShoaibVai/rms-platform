@@ -51,6 +51,7 @@ export const channelPayloadSchemas = {
   'order.placed': eventPayloadSchemas['order.placed'],
   'order.line_bumped': eventPayloadSchemas['order.line_bumped'],
   'order.ready': eventPayloadSchemas['order.ready'],
+  'cart.updated': eventPayloadSchemas['cart.updated'],
   'item.sold_out': eventPayloadSchemas['item.sold_out'],
   'table.status_changed': eventPayloadSchemas['table.status_changed'],
   'human_help.requested': eventPayloadSchemas['human_help.requested'],

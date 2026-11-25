@@ -11,10 +11,12 @@ import {
   voiceTurnRequestSchema,
 } from '@rms/shared-types';
 import type {
+  GuestQuickRepliesResponse,
   VoiceFunnelEventRequest,
   VoiceMenuContextResponse,
   VoiceSessionBootstrapResponse,
   VoiceSessionEndResponse,
+  VoiceTurnRequest,
   VoiceTurnResponse,
 } from '@rms/shared-types';
 import {
@@ -39,7 +41,7 @@ import { TokenService } from '../auth/token.service.js';
 import { DATABASE } from '../config/tokens.js';
 import { OutboxService } from '../events/outbox.service.js';
 import { MenuService } from '../menu/menu.service.js';
-import { badRequest, forbidden, notFound, unauthorized } from '../platform/problems.js';
+import { badRequest, conflict, forbidden, notFound, unauthorized } from '../platform/problems.js';
 import { TenantService } from '../platform/tenant.service.js';
 
 const voiceConfigSchema = z
@@ -82,7 +84,11 @@ export interface VoiceSessionScope {
 
 type VoiceSessionRow = typeof voiceSessions.$inferSelect;
 
-function parseOrBadRequest<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
+function parseOrBadRequest<S extends z.ZodTypeAny>(
+  schema: S,
+  value: unknown,
+  label: string,
+): z.output<S> {
   const parsed = schema.safeParse(value);
   if (!parsed.success) {
     throw badRequest(`${label} failed validation`, {
@@ -272,35 +278,104 @@ export class VoiceService {
 
     return this.tenant.drizzleTransactionFor(
       { orgId: scope.orgId, branchIds: [scope.branchId] },
+      (tx) => this.insertTurn(tx, scope.sessionId, body),
+    );
+  }
+
+  /**
+   * `POST /g/agent/turns` (UI-16 text fallback). The WS bridge owns session
+   * creation, so this only appends to the guest's **active** session and answers
+   * `409 voice-session-required` when there is none — never an implicit session,
+   * which would fork the funnel analytics.
+   */
+  async appendGuestTurn(input: {
+    orgId: string;
+    branchId: string;
+    guestSessionId: string;
+    body: unknown;
+  }): Promise<VoiceTurnResponse> {
+    const body = parseOrBadRequest(voiceTurnRequestSchema, input.body, 'voice turn');
+    const openSince = new Date(Date.now() - VOICE_SESSION_TTL_SECONDS * 1_000);
+
+    const turn = await this.tenant.drizzleTransactionFor(
+      { orgId: input.orgId, branchIds: [input.branchId] },
       async (tx) => {
         const [session] = await tx
-          .select({ turnCount: voiceSessions.turnCount })
+          .select({ id: voiceSessions.id })
           .from(voiceSessions)
-          .where(eq(voiceSessions.id, scope.sessionId))
+          .where(
+            and(
+              eq(voiceSessions.guestSessionId, input.guestSessionId),
+              eq(voiceSessions.branchId, input.branchId),
+              isNull(voiceSessions.endedAt),
+              gt(voiceSessions.startedAt, openSince),
+            ),
+          )
+          .orderBy(desc(voiceSessions.startedAt))
           .limit(1);
-        if (!session) throw notFound('Voice session not found');
-
-        const turnIdx = session.turnCount;
-        await tx.insert(voiceTurns).values({
-          sessionId: scope.sessionId,
-          turnIdx,
-          role: body.role,
-          text: body.text,
-          intent: body.intent ?? null,
-          toolCalls: body.tool_calls,
-          sttConfidence:
-            body.stt_confidence === null || body.stt_confidence === undefined
-              ? null
-              : new Decimal(body.stt_confidence).toFixed(3),
-          latencyMs: body.latency_ms,
-        });
-        await tx
-          .update(voiceSessions)
-          .set({ turnCount: sql`${voiceSessions.turnCount} + 1` })
-          .where(eq(voiceSessions.id, scope.sessionId));
-        return { session_id: scope.sessionId, turn_idx: turnIdx };
+        if (!session) return null;
+        return this.insertTurn(tx, session.id, body);
       },
     );
+
+    if (!turn) {
+      throw conflict(
+        'voice-session-required',
+        'No active voice session',
+        'Open the voice waiter before posting turns; turns attach to the active session.',
+      );
+    }
+    return turn;
+  }
+
+  /** CUS-14 quick replies for the guest PWA (UI-11) and the text fallback. */
+  async guestQuickReplies(
+    orgId: string,
+    branchId: string,
+    locale: 'en' | 'bn',
+  ): Promise<GuestQuickRepliesResponse> {
+    const { items } = await this.menu.getSuggestions(orgId, branchId);
+    return {
+      replies: items.map((item) => ({
+        id: item.id,
+        label: item.name[locale] ?? item.name.en ?? item.slug,
+        menu_item_id: item.id,
+        price: item.price,
+      })),
+    };
+  }
+
+  private async insertTurn(
+    tx: Transaction,
+    sessionId: string,
+    body: VoiceTurnRequest,
+  ): Promise<VoiceTurnResponse> {
+    const [session] = await tx
+      .select({ turnCount: voiceSessions.turnCount })
+      .from(voiceSessions)
+      .where(eq(voiceSessions.id, sessionId))
+      .limit(1);
+    if (!session) throw notFound('Voice session not found');
+
+    const turnIdx = session.turnCount;
+    await tx.insert(voiceTurns).values({
+      sessionId,
+      turnIdx,
+      role: body.role,
+      text: body.text,
+      intent: body.intent ?? null,
+      toolCalls: body.tool_calls,
+      sttConfidence:
+        body.stt_confidence === null || body.stt_confidence === undefined
+          ? null
+          : new Decimal(body.stt_confidence).toFixed(3),
+      latencyMs: body.latency_ms,
+    });
+    await tx
+      .update(voiceSessions)
+      .set({ turnCount: sql`${voiceSessions.turnCount} + 1` })
+      .where(eq(voiceSessions.id, sessionId));
+    return { session_id: sessionId, turn_idx: turnIdx };
   }
 
   async reportEvent(sessionId: string, input: unknown): Promise<{ event_id: number }> {

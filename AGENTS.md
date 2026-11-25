@@ -178,7 +178,7 @@ Rules:
 ### A. Modular monolith — ADR-001
 
 - One deployable `api`. `services/api/src/<context>/` is one bounded context per
-  directory (`auth`, `tenancy`, `menu`, `qr`, `ordering`, `kds`, `floor`,
+  directory (`auth`, `tenancy`, `menu`, `qr`, `cart`, `ordering`, `kds`, `floor`,
   `reservations`, `inventory`, `recipes`, `procurement`, `crm`, `staffing`,
   `payments`, `reports`, `audit`, `voice`, `events`, `internal`).
 - A module owns its tables. Cross-module access is only through an exported
@@ -366,7 +366,7 @@ Rules:
 ### Tests
 
 - Vitest for unit, contract, and integration. Playwright for E2E, staging only.
-- Contract tests must parse every sample payload in the event catalog (31 events).
+- Contract tests must parse every sample payload in the event catalog (33 events).
 - Security tests: the full role × endpoint matrix (100% of pairs), cross-branch IDOR,
   stale guest-token replay, outbox poisoning.
 - Integration tests use real Postgres + Redis from compose. Do not mock RLS, the
@@ -471,9 +471,16 @@ the four Socket.IO namespaces with offline replay (`services/api/src/hono/*`,
 `dist/hono/main.js`). Idempotency is mounted per surface, and `@rms/ui-kit`
 exports the `hc<AppType>` RPC client (`packages/ui-kit/src/rpc.ts`, ADR-015).
 The Prisma→Drizzle service and seed swap is complete and Prisma has been
-removed. Remaining: the pending contract additions; `dist/main.js` is still the
-Nest entrypoint and owns live fan-out (`HONO_SOCKET_EMITTER=false`). Stage 5
-(PWA alignment) is not started.
+removed. The pending contract additions (ADR-013…015) shipped: `cart.updated` +
+`print.requested` in the event catalog (33 events), the durable `/g/cart*` surface
+(`CartService` over `cart_drafts`), `GET /g/agent/quick-replies` + `POST /g/agent/turns`,
+`sold_out_line_ids` on the sold-out conflict, the reprint print-job ledger
+(`print_job_id`, `GET /a/branches/:id/print-jobs`) and `/i/cart*` delegating to the
+same durable cart. Remaining: the `worker-kot-print` consumer only reacts to
+`order.placed`/`order.item_added`, so `print.requested` jobs stay `queued` until that
+consumer branch lands; `voice-gateway-cart` is a documented group with no consumer yet.
+`dist/main.js` is still the Nest entrypoint and owns live fan-out
+(`HONO_SOCKET_EMITTER=false`). Stage 5 (PWA alignment) is not started.
 
 ---
 

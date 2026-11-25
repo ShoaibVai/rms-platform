@@ -5,7 +5,12 @@
  */
 import { z } from 'zod';
 import { localeSchema, moneySchema, uuidSchema } from './primitives.js';
-import { voiceOutcomeSchema } from './events.js';
+import {
+  cartEventLineSchema,
+  cartFiltersSchema,
+  cartStatusSchema,
+  voiceOutcomeSchema,
+} from './events.js';
 import {
   createOrderResponseSchema,
   internalCartCheckoutRequestSchema,
@@ -19,27 +24,25 @@ import {
   voiceToolNameSchema,
 } from './voice.js';
 
-export const cartLineSchema = z.object({
-  line_id: uuidSchema,
-  menu_item_id: uuidSchema,
-  name: z.string(),
-  qty: z.number().int().positive(),
-  unit_price: moneySchema,
-  modifiers: z.array(
-    z.object({
-      id: uuidSchema,
-      name: z.string(),
-      price_delta: moneySchema,
-    }),
-  ),
-  notes: z.string().nullable(),
-});
+/**
+ * Cart contract, shared by the guest surface (`/g/cart*`) and the internal
+ * bridge the voice gateway calls (`/i/cart*`). Durable since ADR-013: Postgres
+ * is authoritative, `version` is the optimistic-concurrency token and `filters`
+ * are the UI-13 allergen/dietary chips (persisted on `cart_drafts.allergy_flags`).
+ */
+export const cartLineSchema = cartEventLineSchema;
 export type CartLine = z.infer<typeof cartLineSchema>;
 
 export const cartSchema = z.object({
   guest_session_id: uuidSchema,
+  /** Null until the first mutation creates the draft (empty cart read). */
+  cart_id: uuidSchema.nullable(),
+  table_id: uuidSchema.nullable(),
+  version: z.number().int().nonnegative(),
+  status: cartStatusSchema,
   items: z.array(cartLineSchema),
   totals: orderTotalsSchema,
+  filters: cartFiltersSchema,
 });
 export type Cart = z.infer<typeof cartSchema>;
 
@@ -49,8 +52,24 @@ export type CartAddItemRequest = z.infer<typeof cartAddItemRequestSchema>;
 export const cartPatchItemRequestSchema = z.object({
   qty: z.number().int().positive().optional(),
   notes: z.string().max(500).nullable().optional(),
+  /** Stale-version guard for offline replay; omitted means "apply to latest". */
+  cart_version: z.number().int().nonnegative().optional(),
 });
 export type CartPatchItemRequest = z.infer<typeof cartPatchItemRequestSchema>;
+
+/** UI-13 chips: `POST /g/cart/filters` replaces the whole chip set. */
+export const cartFiltersRequestSchema = cartFiltersSchema;
+export type CartFiltersRequest = z.infer<typeof cartFiltersRequestSchema>;
+
+/**
+ * Checkout requires `cart_version` (ADR-013 §5): a submit that raced a cart
+ * mutation gets `409 stale-cart` with the current snapshot, so offline replay is
+ * safe and no tapped item is silently dropped.
+ */
+export const cartSubmitRequestSchema = z.object({
+  cart_version: z.number().int().nonnegative(),
+});
+export type CartSubmitRequest = z.infer<typeof cartSubmitRequestSchema>;
 
 export const menuSearchQuerySchema = z.object({
   q: z.string().min(1),
@@ -194,6 +213,33 @@ export const voiceSessionEndResponseSchema = z.object({
   ended_at: z.string().datetime({ offset: true }),
 });
 export type VoiceSessionEndResponse = z.infer<typeof voiceSessionEndResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// Guest agent surface (/g/agent/*) — the guest PWA's text fallback (UI-16) and
+// quick replies (UI-11). They reuse the voice-turn contract, so a typed turn and
+// a spoken turn land in the same `voice_turns` row shape.
+// ---------------------------------------------------------------------------
+
+/** `POST /g/agent/turns`; appends to the guest's **active** voice session. */
+export const guestAgentTurnRequestSchema = voiceTurnRequestSchema;
+export type GuestAgentTurnRequest = z.infer<typeof guestAgentTurnRequestSchema>;
+
+export const guestAgentTurnResponseSchema = voiceTurnResponseSchema;
+export type GuestAgentTurnResponse = z.infer<typeof guestAgentTurnResponseSchema>;
+
+/** `GET /g/agent/quick-replies`; ranking comes from `MenuService.getSuggestions`. */
+export const guestQuickReplySchema = z.object({
+  id: uuidSchema,
+  label: z.string(),
+  menu_item_id: uuidSchema,
+  price: moneySchema,
+});
+export type GuestQuickReply = z.infer<typeof guestQuickReplySchema>;
+
+export const guestQuickRepliesResponseSchema = z.object({
+  replies: z.array(guestQuickReplySchema),
+});
+export type GuestQuickRepliesResponse = z.infer<typeof guestQuickRepliesResponseSchema>;
 
 /** Tool names accepted by the agent router (shared with the LLM adapter). */
 export const voiceToolNameListSchema = z.array(voiceToolNameSchema);

@@ -8,8 +8,9 @@ services/api/src/
 ├── tenancy/         # orgs, branches, RLS context middleware (sets rms.branch_ids per tx)
 ├── menu/            # catalog + modifier groups + branch overrides (86-ing), publish/versioning
 ├── qr/              # table QR tokens, session bootstrap, QR-sheet PDF
+├── cart/            # durable pre-order draft (cart_drafts/items/modifiers), cart.updated
 ├── ordering/        # cart→order, fire, void/comp, approvals, bill split
-├── kds/             # station routing, bump, expo consolidation, recall/reprint
+├── kds/             # station routing, bump, expo consolidation, recall/reprint, print ledger
 ├── floor/           # zones, tables, status FSM, waitlist
 ├── reservations/    # slots, double-booking guard (unique branch+table+slot)
 ├── inventory/       # movements ledger, branch stock, low-stock

@@ -17,6 +17,9 @@ export const EVENT_TYPES = [
   'order.line_bumped',
   'order.ready',
   'order.closed',
+  // Cart & printing (ADR-013, ADR-014)
+  'cart.updated',
+  'print.requested',
   // Menu & availability
   'item.sold_out',
   'item.restored',
@@ -100,6 +103,28 @@ export type PaymentProviderName = (typeof PAYMENT_PROVIDERS)[number];
 export const VOICE_OUTCOMES = ['converted', 'abandoned', 'handoff', 'error'] as const;
 export const voiceOutcomeSchema = z.enum(VOICE_OUTCOMES);
 
+/** `cart_drafts_status_check` (ADR-013). */
+export const CART_STATUSES = ['open', 'converted', 'abandoned', 'expired'] as const;
+export const cartStatusSchema = z.enum(CART_STATUSES);
+export type CartStatus = (typeof CART_STATUSES)[number];
+
+/** `print_jobs_kind_check` (ADR-014). */
+export const PRINT_JOB_KINDS = ['kot_new', 'kot_add', 'kot_reprint', 'receipt'] as const;
+export const printJobKindSchema = z.enum(PRINT_JOB_KINDS);
+export type PrintJobKind = (typeof PRINT_JOB_KINDS)[number];
+
+/** `print_jobs_status_check`; the worker owns every transition after `queued`. */
+export const PRINT_JOB_STATUSES = [
+  'queued',
+  'printing',
+  'printed',
+  'partial',
+  'failed',
+  'skipped',
+] as const;
+export const printJobStatusSchema = z.enum(PRINT_JOB_STATUSES);
+export type PrintJobStatus = (typeof PRINT_JOB_STATUSES)[number];
+
 // ---------------------------------------------------------------------------
 // Ordering
 // ---------------------------------------------------------------------------
@@ -177,6 +202,80 @@ export const orderClosedPayloadSchema = z.object({
   }),
   payment_ids: z.array(uuidSchema),
 });
+
+// ---------------------------------------------------------------------------
+// Cart & printing (ADR-013, ADR-014)
+// ---------------------------------------------------------------------------
+
+/**
+ * One cart line as the guest PWA, the voice gateway and the cart event all see
+ * it. Snapshots (`name`, `unit_price`, modifier names/prices) are immutable once
+ * written (ADR-013); the cart is the pre-order draft, not an order.
+ */
+export const cartEventLineSchema = z.object({
+  line_id: uuidSchema,
+  menu_item_id: uuidSchema,
+  name: z.string(),
+  qty: z.number().int().positive(),
+  unit_price: moneySchema,
+  modifiers: z.array(
+    z.object({
+      id: uuidSchema,
+      name: z.string(),
+      price_delta: moneySchema,
+    }),
+  ),
+  notes: z.string().nullable(),
+});
+export type CartEventLine = z.infer<typeof cartEventLineSchema>;
+
+export const cartTotalsSchema = z.object({
+  subtotal: moneySchema,
+  tax: moneySchema,
+  service_charge: moneySchema,
+  discount: moneySchema,
+  total: moneySchema,
+});
+
+/** UI-13 allergy/dietary chips; persisted on `cart_drafts.allergy_flags`. */
+export const cartFiltersSchema = z.object({
+  allergens: z.array(z.string()).default([]),
+});
+export type CartFilters = z.infer<typeof cartFiltersSchema>;
+
+/**
+ * Full cart snapshot (ADR-013 §3). Clients ignore a snapshot whose `version` is
+ * not greater than the last one they applied, and checkout echoes `cart_version`
+ * so an offline replay that raced a mutation gets `409` instead of a lost item.
+ */
+export const cartUpdatedPayloadSchema = z.object({
+  cart_id: uuidSchema,
+  guest_session_id: uuidSchema,
+  table_id: uuidSchema.nullable(),
+  version: z.number().int().nonnegative(),
+  status: cartStatusSchema,
+  items: z.array(cartEventLineSchema),
+  totals: cartTotalsSchema,
+  filters: cartFiltersSchema,
+  allergy_flags: z.array(z.string()),
+  updated_at: isoDateTimeSchema,
+});
+export type CartUpdatedPayload = z.infer<typeof cartUpdatedPayloadSchema>;
+
+/**
+ * Command for `worker-kot-print` (ADR-014). The api writes the `queued` job row
+ * and this event in one transaction; the worker owns every later transition.
+ * No client room receives it — it is a worker instruction, not a UI delta.
+ */
+export const printRequestedPayloadSchema = z.object({
+  print_job_id: uuidSchema,
+  order_id: uuidSchema,
+  kind: printJobKindSchema,
+  station: prepStationSchema.nullable(),
+  requested_by: uuidSchema.nullable(),
+  requested_at: isoDateTimeSchema,
+});
+export type PrintRequestedPayload = z.infer<typeof printRequestedPayloadSchema>;
 
 // ---------------------------------------------------------------------------
 // Menu & availability
@@ -356,6 +455,8 @@ export const eventPayloadSchemas = {
   'order.line_bumped': orderLineBumpedPayloadSchema,
   'order.ready': orderReadyPayloadSchema,
   'order.closed': orderClosedPayloadSchema,
+  'cart.updated': cartUpdatedPayloadSchema,
+  'print.requested': printRequestedPayloadSchema,
   'item.sold_out': itemSoldOutPayloadSchema,
   'item.restored': itemRestoredPayloadSchema,
   'menu.published': menuPublishedPayloadSchema,

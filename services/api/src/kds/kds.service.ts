@@ -1,14 +1,16 @@
-import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import type {
   KdsTicket,
   KdsTicketsResponse,
   OrderItemStatus,
   PrepStation,
+  PrintJobsResponse,
 } from '@rms/shared-types';
+import { desc, eq, printJobs } from '@rms/db/drizzle';
 import { notFound } from '../platform/problems.js';
 import { TenantService } from '../platform/tenant.service.js';
 import { AuditService } from '../audit/audit.service.js';
+import { OutboxService } from '../events/outbox.service.js';
 import { OrderingService } from '../ordering/ordering.service.js';
 
 /**
@@ -22,6 +24,7 @@ export class KdsService {
     private readonly tenant: TenantService,
     private readonly ordering: OrderingService,
     private readonly audit: AuditService,
+    private readonly outbox: OutboxService,
   ) {}
 
   async getTickets(input: {
@@ -99,8 +102,10 @@ export class KdsService {
   }
 
   /**
-   * UI-25 reprint with audit. The print job itself is a worker concern (Phase 3);
-   * the audit row is the print log in Phase 2.
+   * UI-25 reprint (ADR-014). The api writes the durable `queued` job row and the
+   * `print.requested` outbox row in the same transaction, then the audit entry.
+   * `worker-kot-print` owns every later transition (`printed`/`partial`/`failed`);
+   * nothing here touches printer state.
    */
   async reprint(input: {
     orgId: string;
@@ -108,14 +113,42 @@ export class KdsService {
     staffId: string;
     roleKey: string | null;
     orderId: string;
-  }): Promise<{ order_id: string; status: 'queued'; print_log_id: string }> {
+  }): Promise<{ order_id: string; status: 'queued'; print_job_id: string }> {
     return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: input.branchIds },
       async (tx) => {
         const order = await this.ordering.getOrderForSettlement(tx, input.orderId);
         if (!order) throw notFound('Order not found');
 
-        const printLogId = randomUUID();
+        const [job] = await tx
+          .insert(printJobs)
+          .values({
+            branchId: order.branchId,
+            orderId: order.id,
+            kind: 'kot_reprint',
+            station: null,
+            status: 'queued',
+            attempts: 0,
+            requestedBy: input.staffId,
+          })
+          .returning({ id: printJobs.id });
+        if (!job) throw new Error('print job insert returned no row');
+
+        await this.outbox.appendDrizzle(tx, {
+          aggregateType: 'print_job',
+          aggregateId: job.id,
+          eventType: 'print.requested',
+          branchId: order.branchId,
+          payload: {
+            print_job_id: job.id,
+            order_id: order.id,
+            kind: 'kot_reprint',
+            station: null,
+            requested_by: input.staffId,
+            requested_at: new Date().toISOString(),
+          },
+        });
+
         await this.audit.recordDrizzle(tx, {
           orgId: input.orgId,
           branchId: order.branchId,
@@ -124,10 +157,48 @@ export class KdsService {
           action: 'kds.reprint_requested',
           entity: 'orders',
           entityId: order.id,
-          after: { print_log_id: printLogId },
+          after: { print_job_id: job.id },
         });
 
-        return { order_id: order.id, status: 'queued', print_log_id: printLogId };
+        return { order_id: order.id, status: 'queued' as const, print_job_id: job.id };
+      },
+    );
+  }
+
+  /** OPS-09 / UI-25 admin read: recent printer state for a branch. */
+  async listPrintJobs(input: {
+    orgId: string;
+    branchIds: string[];
+    branchId: string;
+    limit: number;
+  }): Promise<PrintJobsResponse> {
+    return this.tenant.drizzleTransactionFor(
+      { orgId: input.orgId, branchIds: input.branchIds },
+      async (tx) => {
+        const rows = await tx
+          .select()
+          .from(printJobs)
+          .where(eq(printJobs.branchId, input.branchId))
+          .orderBy(desc(printJobs.createdAt))
+          .limit(input.limit);
+
+        return {
+          branch_id: input.branchId,
+          jobs: rows.map((row) => ({
+            id: row.id,
+            branch_id: row.branchId,
+            order_id: row.orderId,
+            kind: row.kind as PrintJobsResponse['jobs'][number]['kind'],
+            station: row.station as PrepStation | null,
+            status: row.status as PrintJobsResponse['jobs'][number]['status'],
+            attempts: row.attempts,
+            printer_target: row.printerTarget,
+            requested_by: row.requestedBy,
+            last_error: row.error,
+            created_at: row.createdAt.toISOString(),
+            printed_at: row.printedAt?.toISOString() ?? null,
+          })),
+        };
       },
     );
   }

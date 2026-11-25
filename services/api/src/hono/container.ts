@@ -12,6 +12,7 @@ import { AuthService } from '../auth/auth.service.js';
 import { RolesService } from '../auth/roles.service.js';
 import { QrService } from '../qr/qr.service.js';
 import { MenuService } from '../menu/menu.service.js';
+import { CartService } from '../cart/cart.service.js';
 import { KdsService } from '../kds/kds.service.js';
 import { FloorService } from '../floor/floor.service.js';
 import { InternalCartService } from '../internal/internal-cart.service.js';
@@ -45,6 +46,7 @@ export interface HonoContainer {
   rateLimits: RateLimitService;
   qr: QrService;
   menu: MenuService;
+  cart: CartService;
   kds: KdsService;
   floor: FloorService;
   internalCart: InternalCartService;
@@ -104,6 +106,7 @@ export async function createHonoContainer(
     rateLimits: app.get(RateLimitService),
     qr: app.get(QrService),
     menu: app.get(MenuService),
+    cart: app.get(CartService),
     kds: app.get(KdsService),
     floor: app.get(FloorService),
     internalCart: app.get(InternalCartService),

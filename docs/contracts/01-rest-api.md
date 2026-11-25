@@ -37,6 +37,42 @@ Idempotency-Key: 6f1c9b2e-...
 | DELETE | `/g/orders/{id}/items/{lineId}` | Remove own line while `pending`. |
 | POST | `/g/human-help` | `{ reason? }` → floor staff alert + WS ack (CUS-09). |
 
+### Durable cart (ADR-013, UI-10/13/16)
+
+The pre-order draft is a Postgres row set (`cart_drafts` / `cart_items` /
+`cart_item_modifiers`), not a Redis key: a tap and a voice tool mutate the same cart,
+every mutation bumps `version` and writes a `cart.updated` event in the same
+transaction. The guest session **always comes from the token** — no body or query
+carries `guest_session_id`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/g/cart` | Current `Cart` (`cart_id`, `table_id`, `version`, `status`, `items[]`, `totals`, `filters`). Empty cart ⇒ `cart_id: null`, `version: 0`. |
+| POST | `/g/cart/items` | `{ line_id?, menu_item_id, qty, modifier_ids?, notes? }` → `201` + full cart. Price/availability come from `MenuService.resolveForOrder`; identical taps merge. |
+| PATCH | `/g/cart/items/{lineId}` | `{ qty?, notes?, cart_version? }` → `200` + full cart. `cart_version` is the stale-write guard. |
+| DELETE | `/g/cart/items/{lineId}` | → `200` + full cart. |
+| POST | `/g/cart/filters` | `{ allergens: string[] }` — UI-13 chips replace the whole set, persisted on `cart_drafts.allergy_flags`, re-stamped on every line and on the order (kitchen callout, UI-23). `POST` matches the existing `/i/cart/filters`. |
+| POST | `/g/cart/checkout` | `{ cart_version }` → `201` + `createOrderResponseSchema`. `409 stale-cart` when the version moved (body carries `current_cart` + `current_version`); `409 sold-out` when a line was 86'd (carries `suggestions[]` + `sold_out_line_ids[]`). The draft is drained and marked `converted`; an offline replay must reuse its `Idempotency-Key` — a second submit without one is `409 cart-not-open`. |
+
+`Cart` shape (zod: `cartSchema` in `packages/shared-types/src/rest-internal.ts`):
+
+```json
+{ "guest_session_id": "uuid", "cart_id": "uuid", "table_id": "uuid",
+  "version": 3, "status": "open",
+  "items": [ { "line_id": "uuid", "menu_item_id": "uuid", "name": "Beef Biryani",
+               "qty": 2, "unit_price": "480.00", "modifiers": [], "notes": null } ],
+  "totals": { "subtotal": "1000.00", "tax": "50.00", "service_charge": "100.00",
+              "discount": "0.00", "total": "1150.00" },
+  "filters": { "allergens": ["peanuts"] } }
+```
+
+### Guest agent (CUS-11…14, UI-11/16)
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/g/agent/quick-replies?locale=bn` | `{ replies: [{ id, label, menu_item_id, price }] }` from `MenuService.getSuggestions` — the UI-11 chips. |
+| POST | `/g/agent/turns` | Text fallback (UI-16): `voiceTurnRequestSchema` body → `{ session_id, turn_idx }`. Appends to the guest's **active** `voice_sessions` row (created by the WS bridge, `POST /i/voice/sessions`). No active session ⇒ `409 voice-session-required`; the endpoint never creates one, so funnel analytics stay truthful. |
+
 ### Payment (CUS-04)
 | Method | Path | Purpose |
 |---|---|---|
@@ -79,7 +115,7 @@ POST /s/orders
 | GET | `/s/kds/tickets` | Snapshot: active tickets for branch (or `?station=grill`) — WS pushes deltas on top. |
 | POST | `/s/kds/lines/{lineId}/bump` | Mark line ready; idempotent; last active line per order → `order.ready` (UI-21). |
 | POST | `/s/kds/tickets/{orderId}/recall` | Re-fire recalled items. |
-| POST | `/s/kds/tickets/{orderId}/reprint` | KOT reprint with print-log audit (UI-25). |
+| POST | `/s/kds/tickets/{orderId}/reprint` | `202` → `{ order_id, status: "queued", print_job_id }`. Inserts a `queued` `print_jobs` row and writes `print.requested` in the same transaction (ADR-014); `worker-kot-print` owns every later transition. |
 
 ### Floor & tables (MGT-04)
 | Method | Path | Purpose |
@@ -109,6 +145,7 @@ POST /s/orders
 | CRM & loyalty (MGT-11/12) | `GET /a/guests?segment=vip`, `GET /a/guests/{id}` (profile drawer payload, UI-37), `POST /a/loyalty/rules` |
 | Guest data rights (docs/security §5) | `POST /a/guests/{id}/export` → `guestDataExportSchema` (profile, orders + lines, reservations, loyalty ledger, voice transcripts), `POST /a/guests/{id}/delete` → `guestDeleteResponseSchema` (soft-delete + PII purge, anonymized order rows retained). Both audited; export `reports.view.branch`, delete `approvals.decide`. |
 | Reports (MGT-09/17/18) | `GET /a/reports/sales?by=item\|hour\|branch`, `GET /a/reports/pnl?date=`, `POST /a/reports/custom` (async → job id + download URL), `GET /a/reports/voice-funnel` (UI-36), `GET /a/reports/insights` (MGT-14) |
+| Print ledger (OPS-09, UI-25) | `GET /a/branches/{id}/print-jobs?limit=50` → `{ branch_id, jobs: [{ id, order_id, kind, station, status, attempts, printer_target, requested_by, last_error, created_at, printed_at }] }` (`printJobsResponseSchema`, ADR-014). Permission `kds.bump`: kitchen/expo operators read it, the worker owns the transitions. |
 | Reviews (MGT-13) | `GET /a/branches/{id}/reviews`, `PATCH /a/branches/{id}/reviews/{reviewId}` (status + recovery note) |
 | Settings (SCR-17) | `GET/PUT /a/settings/{key}`, `GET/PUT /a/rbac/roles/{id}/permissions` (matrix source, UI-32), `GET /a/integrations` |
 
@@ -129,6 +166,12 @@ POST /s/orders
 ## 4. Internal endpoints (`/i`, auth: service token, never proxied publicly)
 
 Used by the voice agent's tools and workers (see voice doc §3.2): `POST /i/cart/items`, `PATCH /i/cart/items/{lineId}`, `DELETE /i/cart/items/{lineId}`, `GET /i/cart`, `POST /i/cart/filters`, `GET /i/menu/search?q=&filters=`, `GET /i/menu/items/{id}`, `GET /i/menu/suggestions`, `POST /i/human-help`, `POST /i/cart/checkout`. Cart is the pre-order draft keyed by guest session; checkout converts it to an `orders` row (channel `voice`).
+
+Since ADR-013 those cart endpoints delegate to the same durable `CartService` as
+`/g/cart*`: Postgres is authoritative, the voice tool and the guest tap write one
+`cart_items` row set, and both emit `cart.updated`. `/i/cart/checkout` still takes an
+explicit item list (the gateway composes it from `GET /i/cart`) and creates the order
+with channel `voice`; the durable draft stays the read model for the agent.
 
 Voice-gateway session bridge (ADR-005). The gateway has no database access, so every
 `voice_sessions` / `voice_turns` write and every funnel event goes through these
@@ -162,6 +205,16 @@ frame contract is in `packages/shared-types/src/voice.ts`.
 { "type": "https://rms.example/errors/sold-out",
   "title": "Item no longer available", "status": 409,
   "detail": "Beef Biryani was just 86'd",
-  "suggestions": ["uuid-chicken-biryani", "uuid-mutton-biryani"] }
+  "suggestions": ["uuid-chicken-biryani", "uuid-mutton-biryani"],
+  "sold_out_line_ids": ["uuid-cart-line"] }
 ```
+
+`sold_out_line_ids` echoes the `line_id` of every unavailable line in the submission
+(the cart line for `/g/cart/checkout`, the client line reference when the PWA sends one),
+so the guest PWA can strike exactly those rows instead of the whole order. It is an
+empty array when the client sent no line references.
+
+`409 stale-cart` (cart checkout) carries `current_cart` and `current_version` so an
+offline replay can re-render instead of silently dropping a tapped line.
+
 Guest-facing errors never leak branch or tenant data beyond the active branch; 429 carries `Retry-After`; 5xx carries a support link (UI-41 behavior).

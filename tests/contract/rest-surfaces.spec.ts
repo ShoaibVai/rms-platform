@@ -2,11 +2,16 @@ import { describe, expect, it } from 'vitest';
 import {
   approvalSchema,
   branchSchema,
+  cartSchema,
   channelPayloadSchemas,
+  guestAgentTurnRequestSchema,
+  guestQuickRepliesResponseSchema,
   inventoryAdjustRequestSchema,
+  kdsReprintResponseSchema,
   kdsTicketSchema,
   orderDetailSchema,
   paymentInitRequestSchema,
+  printJobsResponseSchema,
   realtimeMessageSchema,
   stateResyncSchema,
   webhookAckSchema,
@@ -140,6 +145,79 @@ describe('REST surface contracts', () => {
   it('parses webhook acknowledgements', () => {
     expect(webhookAckSchema.safeParse({ received: true, duplicate: false }).success).toBe(true);
     expect(webhookAckSchema.safeParse({ received: true }).success).toBe(false);
+  });
+
+  it('parses the durable cart, print ledger and guest agent contracts', () => {
+    const cart = {
+      guest_session_id: '00000000-0000-4000-8000-000000000017',
+      cart_id: '00000000-0000-4000-8000-000000000016',
+      table_id: TABLE,
+      version: 3,
+      status: 'open',
+      items: [
+        {
+          line_id: LINE,
+          menu_item_id: ITEM,
+          name: 'Beef Biryani',
+          qty: 2,
+          unit_price: '480.00',
+          modifiers: [{ id: ITEM, name: 'Extra raita', price_delta: '40.00' }],
+          notes: null,
+        },
+      ],
+      totals: {
+        subtotal: '960.00',
+        tax: '48.00',
+        service_charge: '96.00',
+        discount: '0.00',
+        total: '1104.00',
+      },
+      filters: { allergens: ['peanuts'] },
+    };
+    expect(cartSchema.safeParse(cart).success).toBe(true);
+    // `version` is the optimistic-concurrency token: never a string.
+    expect(cartSchema.safeParse({ ...cart, version: '3' }).success).toBe(false);
+
+    expect(
+      printJobsResponseSchema.safeParse({
+        branch_id: BRANCH,
+        jobs: [
+          {
+            id: '00000000-0000-4000-8000-000000000018',
+            branch_id: BRANCH,
+            order_id: ORDER,
+            kind: 'kot_reprint',
+            station: 'grill',
+            status: 'queued',
+            attempts: 0,
+            printer_target: null,
+            requested_by: STAFF,
+            last_error: null,
+            created_at: AT,
+            printed_at: null,
+          },
+        ],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      kdsReprintResponseSchema.safeParse({
+        order_id: ORDER,
+        status: 'queued',
+        print_job_id: '00000000-0000-4000-8000-000000000018',
+      }).success,
+    ).toBe(true);
+
+    expect(
+      guestQuickRepliesResponseSchema.safeParse({
+        replies: [{ id: ITEM, label: 'Beef Biryani', menu_item_id: ITEM, price: '480.00' }],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      guestAgentTurnRequestSchema.safeParse({ role: 'guest', text: 'one biryani' }).success,
+    ).toBe(true);
+    expect(guestAgentTurnRequestSchema.safeParse({ role: 'guest', text: '' }).success).toBe(false);
   });
 });
 

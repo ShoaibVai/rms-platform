@@ -34,6 +34,26 @@ describe('event → room routing (docs/contracts/02-realtime-channels.md)', () =
     expect(targets).toContainEqual({ namespace: '/guest', room: `table:${TABLE}` });
   });
 
+  it('routes the durable cart to the guest table and the staff branch', () => {
+    const targets = targetsForEvent('cart.updated', BRANCH, {
+      cart_id: '00000000-0000-4000-8000-000000000902',
+      table_id: TABLE,
+      version: 3,
+    });
+    expect(targets).toContainEqual({ namespace: '/guest', room: `table:${TABLE}` });
+    expect(targets).toContainEqual({ namespace: '/staff', room: `branch:${BRANCH}` });
+    expect(targets).toContainEqual({ namespace: '/admin', room: `branch:${BRANCH}` });
+  });
+
+  it('keeps print.requested worker-only (no client room, ADR-014)', () => {
+    expect(
+      targetsForEvent('print.requested', BRANCH, {
+        print_job_id: '00000000-0000-4000-8000-000000000903',
+        order_id: ORDER,
+      }),
+    ).toEqual([]);
+  });
+
   it('never routes an event without a branch (no tenant leak)', () => {
     expect(targetsForEvent('order.placed', null, { order_id: ORDER })).toEqual([]);
   });
@@ -47,6 +67,7 @@ describe('event → room routing (docs/contracts/02-realtime-channels.md)', () =
       'order.line_bumped',
       'order.ready',
       'order.closed',
+      'cart.updated',
       'item.sold_out',
       'item.restored',
       'menu.published',

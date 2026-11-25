@@ -34,10 +34,16 @@ export const problemDetailsSchema = z.object({
 });
 export type ProblemDetails = z.infer<typeof problemDetailsSchema>;
 
-/** Sold-out conflict, UI-18: 409 + suggestions[]. */
+/** Sold-out conflict, UI-18: 409 + suggestions[] + the offending order lines. */
 export const soldOutProblemSchema = problemDetailsSchema.extend({
   status: z.literal(409),
   suggestions: z.array(uuidSchema),
+  /**
+   * `line_id`s (client/cart line references) of every unavailable line in the
+   * submitted order, so the guest PWA can strike exactly those rows. Empty when
+   * the client did not send line references.
+   */
+  sold_out_line_ids: z.array(z.string()).default([]),
 });
 
 // ---------------------------------------------------------------------------
@@ -111,6 +117,12 @@ export const menuResponseSchema = z.object({
 export type MenuResponse = z.infer<typeof menuResponseSchema>;
 
 export const orderLineInputSchema = z.object({
+  /**
+   * Client-side line reference (the durable cart line, or the offline PWA's
+   * local line). Echoed back in `sold_out_line_ids` so the client can mark the
+   * exact line instead of the whole order (UI-18).
+   */
+  line_id: uuidSchema.optional(),
   menu_item_id: uuidSchema,
   qty: z.number().int().positive(),
   modifier_ids: z.array(uuidSchema).default([]),

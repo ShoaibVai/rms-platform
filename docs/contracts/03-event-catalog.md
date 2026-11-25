@@ -35,6 +35,36 @@ flowchart LR
 | `order.ready` | kds | `order_id` | Guest status screen (SCR-05); staff toast; table hint |
 | `order.closed` | ordering | `order_id, totals, payment_ids[]` | Loyalty accrual; CRM visit rollup; report rollup; receipt email |
 
+### Cart & printing (ADR-013, ADR-014)
+
+| Event | Producer | Payload (essentials) | Consumers → effect |
+|---|---|---|---|
+| `cart.updated` | cart (api) | `cart_id, guest_session_id, table_id, version, status, items[], totals, filters, allergy_flags, updated_at` | Socket: guest `table:{tableId}` + `branch:*`; `voice-gateway-cart` group pushes `cart.delta` to the active session. Clients ignore a stale `version`. |
+| `print.requested` | kds (api) | `print_job_id, order_id, kind, station, requested_by, requested_at` | `worker-kot-print` only — **no client room**; the worker drives the job `queued → printed/partial/failed`. |
+
+`cart.updated` is the tap↔voice convergence point: one Postgres cart, one event, every
+surface. It always carries the **full snapshot**, so a client never has to merge deltas,
+and `version` is the optimistic-concurrency token checkout echoes back.
+
+```json
+{ "cart_id": "uuid-cart", "guest_session_id": "uuid-guest-session",
+  "table_id": "uuid-tbl", "version": 3, "status": "open",
+  "items": [ { "line_id": "uuid-line", "menu_item_id": "uuid-item",
+               "name": "Beef Biryani", "qty": 2, "unit_price": "480.00",
+               "modifiers": [ { "id": "uuid-mod", "name": "Extra raita", "price_delta": "40.00" } ],
+               "notes": "one without onion" } ],
+  "totals": { "subtotal": "1000.00", "tax": "50.00", "service_charge": "100.00",
+              "discount": "0.00", "total": "1150.00" },
+  "filters": { "allergens": ["peanuts"] }, "allergy_flags": ["peanuts"],
+  "updated_at": "2026-11-22T12:33:41Z" }
+```
+
+```json
+{ "print_job_id": "uuid-job", "order_id": "uuid-ord", "kind": "kot_reprint",
+  "station": "grill", "requested_by": "uuid-staff",
+  "requested_at": "2026-11-22T12:33:41Z" }
+```
+
 ### Menu & availability
 
 | Event | Producer | Payload | Consumers |
@@ -98,12 +128,13 @@ flowchart LR
 | Consumer | Group | Notes |
 |---|---|---|
 | socket emitter | `api-sockets` | stays in `api`; ADR-002 one Socket.IO server |
-| KOT print | `worker-kot-print` | `order.placed`, `order.item_added` |
+| KOT print | `worker-kot-print` | `order.placed`, `order.item_added`; `print.requested` is routed here (ADR-014) but the reprint branch is still pending |
 | inventory | `worker-inventory` | `order.fired`; recipe × qty, deduped by `reference.event_id` |
 | notify | `worker-notify` | `order.closed`, reservation events; consent checked first |
 | loyalty | `worker-loyalty` | `order.closed`; `(account, order, reason)` makes replay a no-op |
 | reports | `worker-reports` | daily Redis rollups (batch path) |
 | voice menu | `voice-gateway-menu` | only `item.sold_out` / `item.restored`; no DB |
+| voice cart | `voice-gateway-cart` | only `cart.updated`; pushes `cart.delta` to the active session (ADR-013). Group defined; the consumer is not built yet. |
 
 Voice funnel events are produced by `voice-gateway` but written by `api` through
 `/i/voice/sessions/{id}/events` (the gateway has no DB access). Every consumer dedupes by

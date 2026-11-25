@@ -71,7 +71,11 @@ The effective branch menu (org catalog ⨝ branch overrides, only in-stock items
 | `escalateToHuman(reason)` | `POST /internal/human-help` | Notifies floor staff (CUS-09) |
 | `submitOrderToKitchen()` | `POST /internal/cart/checkout` | Server recomputes totals and hands to KDS/payment (SCR-06) |
 
-Cart lives server-side (Redis hash `cart:{sessionId}`, persisted to `orders` on checkout) — never in the LLM's memory. The model reads state via `get_cart`, which eliminates drift between what the guest heard and what the kitchen will cook.
+Cart lives server-side as the durable Postgres draft `cart_drafts` / `cart_items`
+(ADR-013), persisted to `orders` on checkout — never in the LLM's memory. The model reads
+state via `get_cart`, which eliminates drift between what the guest heard and what the
+kitchen will cook. Every cart mutation, spoken or tapped, bumps `cart_drafts.version` and
+writes `cart.updated`, so the guest PWA and the agent see one cart.
 
 ### 3.3 Guardrails
 
@@ -130,6 +134,11 @@ Binary messages are PCM16 16 kHz mono; JSON frames are validated by
 
 One active stream per guest session is enforced with a Redis `SET NX` lock
 (`VOICE_MAX_ACTIVE_SECONDS`, default 30 min). The FSM lives in
-`rms:voice:fsm:{sessionId}`; the cart lives in the api's Redis cart, never in the LLM.
-`voice_sessions`, `voice_turns` and the funnel events are written by the api through
-`/i/voice/*`, so the gateway remains DB-free by construction.
+`rms:voice:fsm:{sessionId}`; the cart is the durable Postgres draft (ADR-013), never in
+the LLM. `voice_sessions`, `voice_turns` and the funnel events are written by the api
+through `/i/voice/*`, so the gateway remains DB-free by construction.
+
+The guest PWA's text fallback uses the guest surface: `POST /g/agent/turns` appends to the
+guest's active `voice_sessions` row (409 `voice-session-required` when the WS session is
+not open) and `GET /g/agent/quick-replies` serves the UI-11 chips from
+`MenuService.getSuggestions`.

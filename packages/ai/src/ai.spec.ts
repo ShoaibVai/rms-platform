@@ -53,8 +53,13 @@ function port(overrides: Partial<AgentToolPort> = {}): AgentToolPort {
   return {
     browseMenu: vi.fn(async () => ({ items: [], highlight_ids: [] })),
     getCart: vi.fn(async () => ({
+      cart_id: '00000000-0000-4000-8000-000000000402',
       guest_session_id: '00000000-0000-4000-8000-000000000401',
+      table_id: null,
+      status: 'open' as const,
+      version: 1,
       items: [],
+      filters: { allergens: [] },
       totals: {
         subtotal: '0.00',
         tax: '0.00',
