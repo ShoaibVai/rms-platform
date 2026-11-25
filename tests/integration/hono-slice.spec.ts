@@ -10,9 +10,8 @@ import { io as ioClient } from 'socket.io-client';
 import type { Socket } from 'socket.io-client';
 
 /**
- * Stage 4 slice: Hono owns health, QR bootstrap and the guest menu read path.
- * Nest remains the DI container for the existing Drizzle/RLS services until the
- * remaining routers are ported.
+ * Hono owns the HTTP layer; Nest remains only the DI container for the existing
+ * Drizzle/RLS services.
  */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const API_DIR = path.join(ROOT, 'services/api');
@@ -101,6 +100,7 @@ describe.skipIf(!enabled)('Hono guest read slice', () => {
         NODE_ENV: 'test',
         API_PORT: String(PORT),
         OUTBOX_RELAY_IN_API: 'false',
+        HONO_SOCKET_EMITTER: 'false',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });

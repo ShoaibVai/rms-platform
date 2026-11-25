@@ -28,7 +28,7 @@ export const envSchema = z.object({
   LOGIN_RATE_LIMIT_PER_MIN: z.coerce.number().int().positive().default(5),
   /** Phase 3: the worker owns the relay; this is a rollback switch only. */
   OUTBOX_RELAY_IN_API: booleanString.default('false'),
-  /** Hono slice/DI context sets this false so a second emitter does not consume events. */
+  /** Set by the Hono container from `HONO_SOCKET_EMITTER`; defaults to on. */
   SOCKET_EMITTER_ENABLED: booleanString.default('true'),
   OUTBOX_POLL_MS: z.coerce.number().int().positive().default(200),
   /** Consumer group for the stream→socket bridge; one per deployment. */

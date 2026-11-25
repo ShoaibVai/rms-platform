@@ -3,11 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "main": "./dist/main.js",
+  "main": "./dist/hono/main.js",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "start": "node dist/main.js",
-    "dev": "tsx watch src/main.ts",
+    "start": "node dist/hono/main.js",
+    "dev": "tsx watch src/hono/main.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run src"
   },
@@ -17,9 +17,6 @@
     "@nestjs/common": "^10.4.15",
     "@nestjs/core": "^10.4.15",
     "@nestjs/jwt": "^10.2.0",
-    "@nestjs/platform-express": "^10.4.15",
-    "@nestjs/platform-socket.io": "^10.4.22",
-    "@nestjs/websockets": "^10.4.22",
     "@rms/db": "workspace:*",
     "@rms/shared-types": "workspace:*",
     "@socket.io/redis-adapter": "^8.3.0",
@@ -32,13 +29,10 @@
     "pino": "^9.6.0",
     "qrcode": "^1.5.4",
     "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.1",
     "socket.io": "^4.8.1",
     "zod": "^3.25.76"
   },
   "devDependencies": {
-    "@nestjs/testing": "^10.4.15",
-    "@types/express": "^5.0.0",
     "@types/node": "^22.10.5",
     "@types/qrcode": "^1.5.6",
     "socket.io-client": "^4.8.1",

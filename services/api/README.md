@@ -1,4 +1,4 @@
-# api — NestJS modular monolith (ADR-001)
+# api — Hono modular monolith (ADR-010)
 
 Modules (bounded contexts; no cross-module table writes — see `docs/architecture/03-component-views.md` §1):
 
@@ -21,13 +21,13 @@ services/api/src/
 ├── payments/        # provider adapters (stripe/razorpay/cash), webhooks, refunds
 ├── reports/         # KPI, P&L, heatmap, custom builder (read-replica routed)
 ├── audit/           # append-only audit log interceptor
-├── events/          # outbox writer (unit-of-work), Socket.IO gateways, stream relay API
+├── events/          # outbox writer (unit-of-work), Socket.IO namespaces, stream relay API
 └── internal/        # /i surface for voice-gateway + workers (service token)
 ```
 
 Conventions:
 
-- Controller → guard (JWT/permission + branch scope) → service (tx: domain + outbox) → Drizzle.
+- Hono router → auth/RBAC middleware (+ branch scope, idempotency, validator) → service (tx: domain + outbox) → Drizzle.
 - Every mutation writes `outbox_events` in-transaction (ADR-003).
 - `events/` owns all Socket.IO namespaces; other modules never emit sockets directly.
 - CI architecture lint: module import graph acyclic; no table imported across module boundaries.
@@ -64,6 +64,6 @@ staff confirmation.
 Run:
 
 ```bash
-pnpm --filter @rms/api build && node services/api/dist/main.js
-pnpm --filter @rms/api dev        # tsx watch
+pnpm --filter @rms/api build && node services/api/dist/hono/main.js
+pnpm --filter @rms/api dev        # tsx watch src/hono/main.ts
 ```

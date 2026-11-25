@@ -2,7 +2,7 @@
 # Build from the repository root:
 #   docker build -f services/api/Dockerfile -t rms-api .
 # The workspace packages (@rms/shared-types, @rms/db) are compiled first, then the
-# NestJS api. The runtime image carries only the built artefacts and node_modules.
+# Hono api. The runtime image carries only the built artefacts and node_modules.
 
 FROM node:22-alpine AS build
 RUN corepack enable
@@ -36,4 +36,4 @@ COPY --from=build /repo/services/api/package.json ./services/api/package.json
 WORKDIR /app/services/api
 EXPOSE 3000
 USER node
-CMD ["node", "dist/main.js"]
+CMD ["node", "dist/hono/main.js"]

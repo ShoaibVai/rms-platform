@@ -1,5 +1,4 @@
-import { MiddlewareConsumer, Module } from '@nestjs/common';
-import type { NestModule } from '@nestjs/common';
+import { Module } from '@nestjs/common';
 import { AuthModule } from './auth/auth.module.js';
 import { CartModule } from './cart/cart.module.js';
 import { CrmModule } from './crm/crm.module.js';
@@ -21,8 +20,11 @@ import { SettingsModule } from './settings/settings.module.js';
 import { StaffingModule } from './staffing/staffing.module.js';
 import { TenancyModule } from './tenancy/tenancy.module.js';
 import { VoiceModule } from './voice/voice.module.js';
-import { RequestContextMiddleware } from './platform/request-context.middleware.js';
 
+/**
+ * Composition root for the Hono container (ADR-010). There is no HTTP layer
+ * here: `hono/app.ts` owns routing and `hono/realtime.ts` owns Socket.IO.
+ */
 @Module({
   imports: [
     PlatformModule,
@@ -48,8 +50,4 @@ import { RequestContextMiddleware } from './platform/request-context.middleware.
     VoiceModule,
   ],
 })
-export class AppModule implements NestModule {
-  configure(consumer: MiddlewareConsumer): void {
-    consumer.apply(RequestContextMiddleware).forRoutes('*');
-  }
-}
+export class AppModule {}

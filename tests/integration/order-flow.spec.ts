@@ -14,7 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
  * End-to-end Phase 2 gate: QR session → menu → order → outbox → stream → socket,
  * plus idempotency, KDS completion and webhook settlement.
  *
- * Runs against the built api (`node dist/main.js`) and the compose Postgres/Redis.
+ * Runs against the built api (`node dist/hono/main.js`) and the compose Postgres/Redis.
  *   pnpm build && pnpm test:integration
  */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -114,22 +114,20 @@ describe.skipIf(!enabled)('order flow (Phase 2 exit gate)', () => {
   let guestToken: string;
 
   beforeAll(async () => {
-    child = spawn(process.execPath, ['dist/main.js'], {
+    child = spawn(process.execPath, ['dist/hono/main.js'], {
       cwd: API_DIR,
       env: {
         ...process.env,
         NODE_ENV: 'test',
         API_PORT: String(PORT),
         OUTBOX_RELAY_IN_API: 'true',
+        HONO_SOCKET_EMITTER: 'true',
         RAZORPAY_WEBHOOK_SECRET: RAZORPAY_SECRET,
         SOCKET_CONSUMER_GROUP: 'api-sockets-test',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString();
-      if (!text.includes('Nest')) process.stderr.write(text);
-    });
+    child.stderr?.on('data', (chunk: Buffer) => process.stderr.write(chunk));
 
     await waitForHealth();
 

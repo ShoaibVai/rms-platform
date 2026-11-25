@@ -9,7 +9,7 @@ Operating guide for humans and AI agents. Read this before changing code.
 > Hono, Drizzle ORM and a shared Vercel AI SDK agent. Stages 0–3 are green and
 > `packages/db` is Drizzle-only: Prisma has been removed, so `@rms/db` and
 > `@rms/db/drizzle` both resolve to the Drizzle surface. Do not add Prisma
-> models or Nest controllers; port any residual Nest code.
+> models or Nest HTTP code; only the Nest DI container remains.
 
 ---
 
@@ -82,7 +82,7 @@ rms-platform/
 │   ├── kds-app/          # kitchen display PWA               (SCR-08/09)
 │   └── admin-web/        # management dashboard              (SCR-10…17)
 ├── services/
-│   ├── api/              # NestJS modular monolith            (ADR-001)
+│   ├── api/              # Hono modular monolith (ADR-010)
 │   ├── worker/           # outbox relay + BullMQ consumers    (ADR-003)
 │   └── voice-gateway/    # STT → LLM → TTS pipeline            (ADR-005)
 ├── packages/
@@ -129,7 +129,7 @@ voice-gateway ──service token──> api /i          (never touches the data
 | Runtime         | Node.js 22 LTS                               | one version via `.nvmrc`                                          |
 | Package manager | pnpm 11 workspaces                           | one lockfile; no npm/yarn mixing                                  |
 | Language        | TypeScript 5.x, `strict`                     | no `any` in exported contracts                                    |
-| API             | Hono 4 modular monolith                      | ADR-001 + ADR-010; NestJS until the API stage                     |
+| API             | Hono 4 modular monolith                      | ADR-001 + ADR-010; Nest DI container is transitional              |
 | ORM             | Drizzle ORM 0.45                             | ADR-011; Drizzle only, Prisma removed                             |
 | Database        | PostgreSQL 16                                | RLS required (ADR-004); policies stay SQL                         |
 | Cache / bus     | Redis 7                                      | streams, BullMQ, socket adapter, FSM                              |
@@ -188,7 +188,7 @@ Rules:
   service boundary, so keep it honest.
 - Only `events/` writes `outbox_events` and only `events/` owns Socket.IO gateways.
   Domain modules call the outbox writer inside their own transaction.
-- Request path (target): `Hono router → middleware (auth/RBAC + branch scope + validator) → facade (Drizzle tx: domain + outbox) → Drizzle`.
+- Request path: `Hono router → middleware (auth/RBAC + branch scope + validator) → facade (Drizzle tx: domain + outbox) → Drizzle`.
   No business logic in route handlers.
 - Module import graph must stay acyclic. CI fails on a cycle or a cross-module
   table import.
@@ -295,9 +295,9 @@ Rules:
 - Staff/admin: RS256 JWT, 15 min, claims `org_id`, `branch_ids`, `role_keys`; refresh
   token rotation with reuse detection. Guest: opaque HMAC token, table-scoped, invalid
   when the table returns to `available`. Internal: service token.
-- RBAC permission keys are `{module}.{action}`. Enforce at the guard, again at RLS,
-  and record every mutation in the append-only `audit_logs`.
-- Validate every input (`class-validator` at the REST edge, zod for JSONB/events).
+- RBAC permission keys are `{module}.{action}`. Enforce in the route middleware,
+  again at RLS, and record every mutation in the append-only `audit_logs`.
+- Validate every input (zod on the Hono route chain, zod for JSONB/events).
   Parameterized SQL only. No raw string interpolation.
 - Rate limits: `/g/*` 60 req/min/session; one concurrent voice stream per session;
   login and OTP stricter. `429` always carries `Retry-After`.
@@ -311,8 +311,8 @@ Rules:
 
 ### Naming
 
-- Files and directories: kebab-case. NestJS suffixes: `*.module.ts`, `*.controller.ts`,
-  `*.service.ts`, `*.guard.ts`, `*.gateway.ts`, `*.adapter.ts`.
+- Files and directories: kebab-case. Module suffixes: `*.module.ts`, `*.service.ts`,
+  `*.adapter.ts`; Hono routers live in `hono/app.ts`.
 - Module directories are singular (`ordering`, not `orders`).
 - Packages: `@rms/shared-types`, `@rms/db`, `@rms/ui-kit`.
 - TypeScript internals: `camelCase`. Database columns and all wire JSON: `snake_case`.
@@ -333,7 +333,8 @@ Rules:
 
 ### Validation and errors
 
-- REST: `class-validator` DTOs. Shared zod schemas are the client/contract mirror and
+- REST: zod schemas on the Hono route chain; `class-validator` DTOs remain the
+  service input types. Shared zod schemas are the client/contract mirror and
   a parity test keeps them aligned.
 - Errors are RFC 9457 `application/problem+json` with `type`, `title`, `status`,
   `detail`, plus extensions. Sold-out = `409` + `suggestions[]`. Guest errors never
@@ -462,8 +463,8 @@ inventory, recipes, purchasing, floor plan, reservations, reports/insights, CRM/
 reviews, settings/RBAC, staffing, merchant payment QR). Merchant QR settlement is ADR-009;
 gateway adapters remain disabled stubs.
 
-**Migration status (ADR-010…015):** Stages 0–3 are green. Stage 4 is in
-progress: Hono owns every route — health, QR/guest menu, staff auth/RBAC,
+**Migration status (ADR-010…015):** Stages 0–3 are green. Stage 4 is complete:
+Hono owns every route — health, QR/guest menu, staff auth/RBAC,
 ordering, payments, KDS, floor, the internal cart/voice bridge, the admin
 modules (tenancy, menu/QR sheet, inventory, recipes, procurement, CRM,
 reservations, reports, reviews, settings/RBAC, staffing), payment webhooks and
@@ -479,8 +480,12 @@ removed. The pending contract additions (ADR-013…015) shipped: `cart.updated` 
 same durable cart. Remaining: the `worker-kot-print` consumer only reacts to
 `order.placed`/`order.item_added`, so `print.requested` jobs stay `queued` until that
 consumer branch lands; `voice-gateway-cart` is a documented group with no consumer yet.
-`dist/main.js` is still the Nest entrypoint and owns live fan-out
-(`HONO_SOCKET_EMITTER=false`). Stage 5 (PWA alignment) is not started.
+`dist/hono/main.js` is the only API entrypoint and owns live fan-out
+(`HONO_SOCKET_EMITTER` defaults to `true`). The Nest HTTP layer has been deleted:
+no controllers, guards, decorators, filters, interceptors, middleware or gateways
+remain, and `NestFactory.createApplicationContext(AppModule)` in
+`hono/container.ts` is the only Nest usage — a transitional DI container for the
+Drizzle/RLS services. Stage 5 (PWA alignment) is not started.
 
 ---
 

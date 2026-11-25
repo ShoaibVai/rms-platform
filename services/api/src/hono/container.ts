@@ -1,3 +1,4 @@
+import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import type { INestApplicationContext } from '@nestjs/common';
 import type { DatabaseClient } from '@rms/db/drizzle';
@@ -69,14 +70,13 @@ export interface HonoContainer {
 }
 
 /**
- * Nest is used only as a DI container in the Hono slice. No HTTP adapter,
- * controller or Socket.IO gateway is created here, and the long-running
- * stream consumers are disabled so only the real API/worker own them.
+ * Nest is used only as a DI container for the Hono API. No HTTP adapter,
+ * controller or Socket.IO gateway is created here.
  */
 export interface HonoContainerOptions {
   /**
-   * Only the process that serves Socket.IO may consume `rms:events`; during the
-   * dual-run window the Nest API owns live fan-out, so this defaults to false.
+   * The Hono process is the only API entrypoint, so it owns live fan-out unless
+   * `HONO_SOCKET_EMITTER=false` is set (tests that do not assert sockets do this).
    */
   socketEmitter?: boolean;
 }
@@ -84,8 +84,9 @@ export interface HonoContainerOptions {
 export async function createHonoContainer(
   options: HonoContainerOptions = {},
 ): Promise<HonoContainer> {
-  process.env.SOCKET_EMITTER_ENABLED = options.socketEmitter ? 'true' : 'false';
-  process.env.OUTBOX_RELAY_IN_API = 'false';
+  // `??` keeps an explicit option authoritative; otherwise honour the env, default ON.
+  const socketEmitter = options.socketEmitter ?? process.env.HONO_SOCKET_EMITTER !== 'false';
+  process.env.SOCKET_EMITTER_ENABLED = socketEmitter ? 'true' : 'false';
 
   const app = await NestFactory.createApplicationContext(AppModule, {
     logger: false,

@@ -23,7 +23,7 @@ Engineered architecture for the platform specified in **RMS Feature & UI Specifi
 
 ## Architecture at a glance
 
-- **Monorepo**: 4 React PWAs (guest, staff, KDS, admin) + NestJS modular monolith (`api`) + `worker` (outbox relay + Redis Stream consumers) + `voice-gateway` — one language, one contract package.
+- **Monorepo**: 4 React PWAs (guest, staff, KDS, admin) + Hono modular monolith (`api`) + `worker` (outbox relay + Redis Stream consumers) + `voice-gateway` — one language, one contract package.
 - **Real-time backbone**: transactional outbox → Redis Streams → Socket.IO rooms (`kds:{branch}`, `menu:{branch}`, `order:{id}`, …) — 86'd items vanish from menus, tickets age, voice carts mirror taps, all event-driven.
 - **Tenancy**: shared schema, `branch_id` + Postgres RLS; org-level menu catalog with per-branch overrides.
 - **Voice (Phase 3)**: streaming STT → tool-calling LLM → streaming TTS, Redis FSM, server-side cart via `/i`, per-branch persona, < 1.3 s perceived latency budget.
@@ -57,7 +57,7 @@ Engineered architecture for the platform specified in **RMS Feature & UI Specifi
 │   ├── kds-app/          # kitchen display PWA               (SCR-08/09)
 │   └── admin-web/        # management dashboard              (SCR-10…17)
 ├── services/
-│   ├── api/              # NestJS modular monolith           (ADR-001)
+│   ├── api/              # Hono modular monolith (ADR-010)
 │   ├── worker/           # outbox relay + stream consumers   (ADR-003)
 │   └── voice-gateway/    # STT/LLM/TTS pipeline              (ADR-005)
 ├── packages/
@@ -95,7 +95,7 @@ pnpm test:security                  # RBAC, cross-branch IDOR, stale tokens, rat
 Run the processes locally (they load the repository `.env`):
 
 ```bash
-pnpm --filter @rms/api build && node services/api/dist/main.js
+pnpm --filter @rms/api build && node services/api/dist/hono/main.js
 pnpm --filter @rms/worker build && node services/worker/dist/main.js
 pnpm --filter @rms/voice-gateway build && node services/voice-gateway/dist/main.js
 curl -fsS http://localhost:3000/health   # api

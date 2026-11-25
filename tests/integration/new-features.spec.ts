@@ -76,20 +76,18 @@ describe.skipIf(!enabled)('merchant QR, reviews, inventory, reservations and rep
   let methodId: string;
 
   beforeAll(async () => {
-    child = spawn(process.execPath, ['dist/main.js'], {
+    child = spawn(process.execPath, ['dist/hono/main.js'], {
       cwd: API_DIR,
       env: {
         ...process.env,
         NODE_ENV: 'test',
         API_PORT: String(PORT),
         OUTBOX_RELAY_IN_API: 'false',
+        HONO_SOCKET_EMITTER: 'false',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString();
-      if (!text.includes('Nest')) process.stderr.write(text);
-    });
+    child.stderr?.on('data', (chunk: Buffer) => process.stderr.write(chunk));
     await health();
 
     owner = new Client({ connectionString: ownerUrl });

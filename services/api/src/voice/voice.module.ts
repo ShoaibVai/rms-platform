@@ -3,7 +3,6 @@ import { AuditModule } from '../audit/audit.module.js';
 import { AuthModule } from '../auth/auth.module.js';
 import { EventsModule } from '../events/events.module.js';
 import { MenuModule } from '../menu/menu.module.js';
-import { VoiceController } from './voice.controller.js';
 import { VoiceService } from './voice.service.js';
 
 /**
@@ -12,7 +11,6 @@ import { VoiceService } from './voice.service.js';
  */
 @Module({
   imports: [AuthModule, EventsModule, MenuModule, AuditModule],
-  controllers: [VoiceController],
   providers: [VoiceService],
 })
 export class VoiceModule {}

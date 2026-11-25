@@ -102,7 +102,7 @@ describe.skipIf(!enabled)('voice pipeline (Phase 3 exit gate)', () => {
     owner = new Client({ connectionString: ownerUrl });
     await owner.connect();
 
-    apiProcess = spawn(process.execPath, ['dist/main.js'], {
+    apiProcess = spawn(process.execPath, ['dist/hono/main.js'], {
       cwd: API_DIR,
       env: {
         ...process.env,

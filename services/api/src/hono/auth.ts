@@ -21,7 +21,7 @@ function clientIp(header: string | undefined): string {
 }
 
 /**
- * Guest authentication for the Hono slice. Mirrors the Nest guard exactly:
+ * Guest authentication. Mirrors the former Nest guard semantics exactly:
  * verified claims only, hashed-token check, table invalidation and the
  * 60 req/min/session limit (TEC-09/ADR-004).
  */

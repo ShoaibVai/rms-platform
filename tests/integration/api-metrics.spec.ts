@@ -15,7 +15,7 @@ import type { RealtimeEnvelope } from '../../packages/shared-types/src/index.js'
  * AGENTS §5D: commit → Socket.IO delivery is measured as
  * `socket_delivery_seconds` and the API exposes `/metrics` for Prometheus.
  *
- * The live test uses the default API entrypoint (`dist/main.js`) with the relay
+ * The live test uses the default API entrypoint (`dist/hono/main.js`) with the relay
  * enabled and a real QR order, so the measured path is outbox commit → relay →
  * stream → emitter → socket, exactly as in production. It never writes to
  * `rms:events` directly: stream IDs must stay compatible with the relay's
@@ -139,13 +139,14 @@ describe.skipIf(!DATABASE)('socket delivery metric', () => {
   const group = `api-sockets-metrics-${randomUUID().slice(0, 8)}`;
 
   beforeAll(async () => {
-    child = spawn(process.execPath, ['dist/main.js'], {
+    child = spawn(process.execPath, ['dist/hono/main.js'], {
       cwd: API_DIR,
       env: {
         ...process.env,
         NODE_ENV: 'test',
         API_PORT: String(PORT),
         OUTBOX_RELAY_IN_API: 'true',
+        HONO_SOCKET_EMITTER: 'true',
         SOCKET_CONSUMER_GROUP: group,
       },
       stdio: ['ignore', 'pipe', 'pipe'],

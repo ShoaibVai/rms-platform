@@ -369,9 +369,8 @@ function json<S extends z.ZodTypeAny>(schema: S) {
 }
 
 /**
- * Hono Stage 4 surface. Guest reads, staff auth/KDS/floor and the internal
- * voice/cart bridge are ported; admin/webhooks still run on the Nest server until
- * their routers and Socket.IO are ported.
+ * The API surface (ADR-010). This is the only router; `hono/container.ts`
+ * resolves the services and `hono/realtime.ts` attaches Socket.IO.
  */
 export function createHonoApp(container: HonoContainer) {
   return (

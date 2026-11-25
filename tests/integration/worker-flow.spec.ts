@@ -127,7 +127,7 @@ describe.skipIf(!enabled)('worker flow (Phase 3 exit gate)', () => {
       [BRANCH, INGREDIENT_RICE],
     );
 
-    apiProcess = spawn(process.execPath, ['dist/main.js'], {
+    apiProcess = spawn(process.execPath, ['dist/hono/main.js'], {
       cwd: API_DIR,
       env: {
         ...process.env,
