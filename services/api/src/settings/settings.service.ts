@@ -1,5 +1,16 @@
 import { Injectable } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
+import {
+  and,
+  asc,
+  branchPaymentMethods,
+  branches,
+  eq,
+  inArray,
+  orgSettings,
+  rolePermissions,
+  roles,
+  sql,
+} from '@rms/db/drizzle';
 import { DEFAULT_ROLE_PERMISSIONS, PERMISSION_KEYS } from '@rms/shared-types';
 import type { PermissionKey } from '@rms/shared-types';
 import { AuditService } from '../audit/audit.service.js';
@@ -22,8 +33,12 @@ export class SettingsService {
   ) {}
 
   async listSettings(orgId: string): Promise<{ settings: Array<{ key: string; value: unknown }> }> {
-    return this.tenant.transactionFor({ orgId, branchIds: [] }, async (tx) => {
-      const rows = await tx.orgSetting.findMany({ where: { orgId }, orderBy: { key: 'asc' } });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [] }, async (tx) => {
+      const rows = await tx
+        .select({ key: orgSettings.key, value: orgSettings.value })
+        .from(orgSettings)
+        .where(eq(orgSettings.orgId, orgId))
+        .orderBy(asc(orgSettings.key));
       return { settings: rows.map((row) => ({ key: row.key, value: row.value })) };
     });
   }
@@ -34,20 +49,24 @@ export class SettingsService {
     key: string;
     value: unknown;
   }): Promise<{ key: string; value: unknown }> {
-    return this.tenant.transactionFor({ orgId: input.orgId, branchIds: [] }, async (tx) => {
-      const row = await tx.orgSetting.upsert({
-        where: { orgId_key: { orgId: input.orgId, key: input.key } },
-        create: { orgId: input.orgId, key: input.key, value: input.value as never },
-        update: { value: input.value as never },
-      });
-      await this.audit.record(tx, {
+    return this.tenant.drizzleTransactionFor({ orgId: input.orgId, branchIds: [] }, async (tx) => {
+      const [row] = await tx
+        .insert(orgSettings)
+        .values({ orgId: input.orgId, key: input.key, value: input.value })
+        .onConflictDoUpdate({
+          target: [orgSettings.orgId, orgSettings.key],
+          set: { value: input.value, updatedAt: new Date() },
+        })
+        .returning({ key: orgSettings.key, value: orgSettings.value });
+      if (!row) throw new Error('setting upsert returned no row');
+      await this.audit.recordDrizzle(tx, {
         orgId: input.orgId,
         actorId: input.staffId,
         actorRole: 'admin',
         action: 'setting.updated',
         entity: 'org_settings',
         entityId: `${input.orgId}:${input.key}`,
-        after: { value: input.value as Prisma.InputJsonValue },
+        after: { value: input.value },
       });
       return { key: row.key, value: row.value };
     });
@@ -56,18 +75,31 @@ export class SettingsService {
   async rbacMatrix(
     orgId: string,
   ): Promise<{ roles: RoleMatrixRow[]; permissions: PermissionKey[] }> {
-    return this.tenant.transactionFor({ orgId, branchIds: [] }, async (tx) => {
-      const roles = await tx.role.findMany({
-        where: { orgId },
-        orderBy: { key: 'asc' },
-        include: { rolePermissions: true },
-      });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [] }, async (tx) => {
+      const rows = await tx
+        .select({ id: roles.id, key: roles.key, name: roles.name })
+        .from(roles)
+        .where(eq(roles.orgId, orgId))
+        .orderBy(asc(roles.key));
+
+      const roleIds = rows.map((role) => role.id);
+      const entries = roleIds.length
+        ? await tx
+            .select({
+              roleId: rolePermissions.roleId,
+              permissionId: rolePermissions.permissionId,
+            })
+            .from(rolePermissions)
+            .where(inArray(rolePermissions.roleId, roleIds))
+        : [];
+
       return {
-        roles: roles.map((role) => ({
+        roles: rows.map((role) => ({
           id: role.id,
           role: role.key,
           name: role.name,
-          permissions: role.rolePermissions
+          permissions: entries
+            .filter((entry) => entry.roleId === role.id)
             .map((entry) => entry.permissionId)
             .filter((key): key is PermissionKey =>
               (PERMISSION_KEYS as readonly string[]).includes(key),
@@ -84,25 +116,26 @@ export class SettingsService {
     roleId: string;
     permissions: PermissionKey[];
   }): Promise<{ roles: RoleMatrixRow[]; permissions: PermissionKey[] }> {
-    await this.tenant.transactionFor({ orgId: input.orgId, branchIds: [] }, async (tx) => {
-      const role = await tx.role.findFirst({ where: { id: input.roleId, orgId: input.orgId } });
+    await this.tenant.drizzleTransactionFor({ orgId: input.orgId, branchIds: [] }, async (tx) => {
+      const [role] = await tx
+        .select({ id: roles.id, key: roles.key })
+        .from(roles)
+        .where(and(eq(roles.id, input.roleId), eq(roles.orgId, input.orgId)))
+        .limit(1);
       if (!role) throw notFound('Role not found');
       const unknown = input.permissions.filter(
         (key) => !(PERMISSION_KEYS as readonly string[]).includes(key),
       );
       if (unknown.length > 0) throw badRequest(`Unknown permissions: ${unknown.join(', ')}`);
 
-      await tx.rolePermission.deleteMany({ where: { roleId: role.id } });
+      await tx.delete(rolePermissions).where(eq(rolePermissions.roleId, role.id));
       if (input.permissions.length > 0) {
-        await tx.rolePermission.createMany({
-          data: input.permissions.map((permissionId) => ({
-            roleId: role.id,
-            permissionId,
-          })),
-          skipDuplicates: true,
-        });
+        await tx
+          .insert(rolePermissions)
+          .values(input.permissions.map((permissionId) => ({ roleId: role.id, permissionId })))
+          .onConflictDoNothing();
       }
-      await this.audit.record(tx, {
+      await this.audit.recordDrizzle(tx, {
         orgId: input.orgId,
         actorId: input.staffId,
         actorRole: 'admin',
@@ -127,11 +160,25 @@ export class SettingsService {
     }>;
   }> {
     const now = new Date().toISOString();
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const [branch, paymentMethods] = await Promise.all([
-        tx.branch.findUniqueOrThrow({ where: { id: branchId } }),
-        tx.branchPaymentMethod.count({ where: { branchId, isActive: true } }),
-      ]);
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const [branch] = await tx
+        .select({
+          voicePersonaName: branches.voicePersonaName,
+          voiceConfig: branches.voiceConfig,
+        })
+        .from(branches)
+        .where(eq(branches.id, branchId))
+        .limit(1);
+      if (!branch) throw notFound('Branch not found');
+
+      const [paymentCount] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(branchPaymentMethods)
+        .where(
+          and(eq(branchPaymentMethods.branchId, branchId), eq(branchPaymentMethods.isActive, true)),
+        );
+      const paymentMethods = paymentCount?.count ?? 0;
+
       const voiceConfigured =
         Boolean(branch.voicePersonaName) && Object.keys(branch.voiceConfig as object).length > 0;
       const emailConfigured = Boolean(process.env.EMAIL_WEBHOOK_URL || process.env.SMTP_URL);
@@ -196,21 +243,36 @@ export class SettingsService {
     persona_avatar_url: string | null;
     greeting: string | null;
   }> {
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const [rows, branch] = await Promise.all([
-        tx.orgSetting.findMany({
-          where: {
-            orgId,
-            key: {
-              in: ['guest.wifi_ssid', 'guest.wifi_password', 'guest.rewards_note', 'guest.games'],
-            },
-          },
-        }),
-        tx.branch.findUniqueOrThrow({
-          where: { id: branchId },
-          select: { name: true, voicePersonaName: true, voicePersonaAvatarUrl: true, locale: true },
-        }),
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const [rows, branchRows] = await Promise.all([
+        tx
+          .select({ key: orgSettings.key, value: orgSettings.value })
+          .from(orgSettings)
+          .where(
+            and(
+              eq(orgSettings.orgId, orgId),
+              inArray(orgSettings.key, [
+                'guest.wifi_ssid',
+                'guest.wifi_password',
+                'guest.rewards_note',
+                'guest.games',
+              ]),
+            ),
+          ),
+        tx
+          .select({
+            name: branches.name,
+            voicePersonaName: branches.voicePersonaName,
+            voicePersonaAvatarUrl: branches.voicePersonaAvatarUrl,
+            locale: branches.locale,
+          })
+          .from(branches)
+          .where(eq(branches.id, branchId))
+          .limit(1),
       ]);
+      const branch = branchRows[0];
+      if (!branch) throw notFound('Branch not found');
+
       const byKey = new Map(rows.map((row) => [row.key, row.value]));
       const text = (key: string): string | null =>
         typeof byKey.get(key) === 'string' ? (byKey.get(key) as string) : null;

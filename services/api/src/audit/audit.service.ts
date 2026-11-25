@@ -11,8 +11,8 @@ export interface AuditInput {
   action: string;
   entity: string;
   entityId?: string | null;
-  before?: Prisma.InputJsonValue | null;
-  after?: Prisma.InputJsonValue | null;
+  before?: unknown;
+  after?: unknown;
   ip?: string | null;
 }
 
@@ -36,8 +36,8 @@ export class AuditService {
         action: input.action,
         entity: input.entity,
         entityId: input.entityId ?? null,
-        before: input.before ?? undefined,
-        after: input.after ?? undefined,
+        before: (input.before ?? undefined) as Prisma.InputJsonValue | undefined,
+        after: (input.after ?? undefined) as Prisma.InputJsonValue | undefined,
         ip: input.ip ?? null,
       },
     });
