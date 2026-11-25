@@ -15,7 +15,7 @@ export interface KotLine {
 }
 
 export interface KotTicket {
-  kind: 'new' | 'add';
+  kind: 'new' | 'add' | 'reprint';
   orderNo: string;
   tableLabel: string | null;
   channel: string;
@@ -60,7 +60,7 @@ export function buildKotTicket(ticket: KotTicket): Buffer {
     command(ESC, 0x40), // initialize
     command(ESC, 0x61, 0x01), // center
     command(ESC, 0x45, 0x01), // bold on
-    line(ticket.kind === 'new' ? 'NEW ORDER' : 'ADD TO ORDER'),
+    line(ticket.kind === 'new' ? 'NEW ORDER' : ticket.kind === 'add' ? 'ADD TO ORDER' : 'REPRINT'),
     command(ESC, 0x45, 0x00),
     line(ticket.orderNo),
     line(ticket.tableLabel ? `Table ${ticket.tableLabel}` : 'Takeaway / counter'),

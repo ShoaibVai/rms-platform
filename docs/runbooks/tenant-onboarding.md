@@ -58,9 +58,8 @@ Recipe/plate cost: `PUT /a/recipes/$ITEM` after ingredients exist
 `PRINTER_ENDPOINTS=tcp://host:9100,...` is a **worker-wide** setting (not
 per branch yet). Set it in the worker env, restart the worker, then send a test
 print via `POST /s/kds/tickets/$ORDER/reprint` and confirm
-`GET /a/branches/$BRANCH/print-jobs` shows a `queued`/`printed` job. Remember:
-reprint jobs stay `queued` until `worker-kot-print` consumes `print.requested`
-(known gap, AGENTS §8).
+`GET /a/branches/$BRANCH/print-jobs` shows a `queued` → `printed` transition
+(the worker consumes `print.requested`).
 
 ## 6. Integrations and go-live smoke
 

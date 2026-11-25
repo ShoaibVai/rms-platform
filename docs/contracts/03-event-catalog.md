@@ -128,7 +128,7 @@ and `version` is the optimistic-concurrency token checkout echoes back.
 | Consumer | Group | Notes |
 |---|---|---|
 | socket emitter | `api-sockets` | stays in `api`; ADR-002 one Socket.IO server |
-| KOT print | `worker-kot-print` | `order.placed`, `order.item_added`; `print.requested` is routed here (ADR-014) but the reprint branch is still pending |
+| KOT print | `worker-kot-print` | `order.placed`, `order.item_added`, `print.requested` (reprint ledger; ADR-014) |
 | inventory | `worker-inventory` | `order.fired`; recipe × qty, deduped by `reference.event_id` |
 | notify | `worker-notify` | `order.closed`, reservation events; consent checked first |
 | loyalty | `worker-loyalty` | `order.closed`; `(account, order, reason)` makes replay a no-op |

@@ -477,9 +477,9 @@ removed. The pending contract additions (ADR-013…015) shipped: `cart.updated` 
 (`CartService` over `cart_drafts`), `GET /g/agent/quick-replies` + `POST /g/agent/turns`,
 `sold_out_line_ids` on the sold-out conflict, the reprint print-job ledger
 (`print_job_id`, `GET /a/branches/:id/print-jobs`) and `/i/cart*` delegating to the
-same durable cart. Remaining: the `worker-kot-print` consumer only reacts to
-`order.placed`/`order.item_added`, so `print.requested` jobs stay `queued` until that
-consumer branch lands; `voice-gateway-cart` is a documented group with no consumer yet.
+same durable cart. `worker-kot-print` also consumes `print.requested` and drives the
+job `queued → printed/partial/failed` (including reprints); `voice-gateway-cart` is
+a documented group with no consumer yet.
 `dist/hono/main.js` is the only API entrypoint and owns live fan-out
 (`HONO_SOCKET_EMITTER` defaults to `true`). The Nest HTTP layer has been deleted:
 no controllers, guards, decorators, filters, interceptors, middleware or gateways

@@ -102,6 +102,7 @@ describe.skipIf(!enabled)('worker flow (Phase 3 exit gate)', () => {
   let printer: Server;
   let printerBytes = Buffer.alloc(0);
   let waiterToken = '';
+  let chefToken = '';
   let guestToken = '';
   let itemId = '';
   let modifierIds: string[] = [];
@@ -146,6 +147,12 @@ describe.skipIf(!enabled)('worker flow (Phase 3 exit gate)', () => {
       body: { email: 'waiter@demo.rms', password: 'demo1234!' },
     });
     waiterToken = waiter.body.access_token ?? '';
+
+    const chef = await api<Record<string, string>>('/s/auth/login', {
+      method: 'POST',
+      body: { email: 'chef@demo.rms', password: 'demo1234!' },
+    });
+    chefToken = chef.body.access_token ?? '';
 
     const session = await api<{ session_token: string }>('/g/session', {
       method: 'POST',
@@ -247,6 +254,27 @@ describe.skipIf(!enabled)('worker flow (Phase 3 exit gate)', () => {
       return result.rows[0] ?? null;
     });
     expect(printJob.status).toBe('printed');
+
+    // Reprint flows through print.requested: the API writes a queued ledger row,
+    // the worker owns the transition and actually prints (ADR-014).
+    const reprint = await api<{ print_job_id: string; status: string }>(
+      `/s/kds/tickets/${order.id}/reprint`,
+      { method: 'POST', token: chefToken },
+    );
+    expect(reprint.status).toBe(202);
+    expect(reprint.body.status).toBe('queued');
+
+    const reprintJob = await waitFor('reprint job printed', async () => {
+      const result = await owner.query<{ status: string }>(
+        `SELECT status FROM print_jobs WHERE id = $1`,
+        [reprint.body.print_job_id],
+      );
+      return result.rows[0]?.status === 'printed' ? result.rows[0] : null;
+    });
+    expect(reprintJob.status).toBe('printed');
+    await waitFor('reprint ticket bytes', async () =>
+      printerBytes.toString('utf8').includes('REPRINT') ? true : null,
+    );
 
     const movement = await waitFor('inventory movement', async () => {
       const result = await owner.query<{ delta: string }>(
