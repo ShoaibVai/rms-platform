@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { Prisma as PrismaNs } from '@prisma/client';
 import QRCode from 'qrcode';
 import { z } from 'zod';
-import { asJsonObject, asI18n, money } from '../platform/money.js';
+import { asI18n, asJsonObject, asc, branches, eq, money, restaurantTables } from '@rms/db/drizzle';
 import { conflict, notFound } from '../platform/problems.js';
 import { TenantService } from '../platform/tenant.service.js';
 import { AuditService } from '../audit/audit.service.js';
@@ -25,6 +25,9 @@ export class TenancyService {
   /**
    * Tenancy facade for other modules: pricing/currency context needed to total an
    * order, without importing the Branch model elsewhere (ADR-001).
+   *
+   * Still Prisma-shaped because `ordering` calls it inside its Prisma
+   * transaction; it moves to Drizzle together with that module (P1-6 step 3).
    */
   async orderContext(
     tx: Prisma.TransactionClient,
@@ -49,8 +52,8 @@ export class TenancyService {
   }
 
   async listBranches(orgId: string): Promise<Array<Record<string, unknown>>> {
-    return this.tenant.transactionFor({ orgId, branchIds: [] }, async (tx) => {
-      const rows = await tx.branch.findMany({ orderBy: { code: 'asc' } });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [] }, async (tx) => {
+      const rows = await tx.select().from(branches).orderBy(asc(branches.code));
       return rows.map((row) => this.toBranch(row));
     });
   }
@@ -60,8 +63,12 @@ export class TenancyService {
     dto: BranchCreateDto,
     actorId: string,
   ): Promise<Record<string, unknown>> {
-    return this.tenant.transactionFor({ orgId, branchIds: [] }, async (tx) => {
-      const exists = await tx.branch.findFirst({ where: { code: dto.code }, select: { id: true } });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [] }, async (tx) => {
+      const [exists] = await tx
+        .select({ id: branches.id })
+        .from(branches)
+        .where(eq(branches.code, dto.code))
+        .limit(1);
       if (exists) {
         throw conflict(
           'branch-code-taken',
@@ -70,30 +77,32 @@ export class TenancyService {
         );
       }
 
-      const row = await tx.branch.create({
-        data: {
+      const [row] = await tx
+        .insert(branches)
+        .values({
           orgId,
           code: dto.code,
           name: dto.name,
-          locale: localeSchema.safeParse(dto.locale).success ? dto.locale : 'en',
+          locale: localeSchema.safeParse(dto.locale).success ? (dto.locale as string) : 'en',
           timezone: dto.timezone ?? 'Asia/Dhaka',
-          taxRate: new PrismaNs.Decimal(dto.tax_rate ?? '0.00'),
-          serviceChargeRate: new PrismaNs.Decimal(dto.service_charge_rate ?? '0.00'),
+          taxRate: dto.tax_rate ?? '0.00',
+          serviceChargeRate: dto.service_charge_rate ?? '0.00',
           voicePersonaName: dto.voice_persona_name ?? null,
           voicePersonaAvatarUrl: dto.voice_persona_avatar_url ?? null,
-          voiceConfig: (dto.voice_config ?? {}) as Prisma.InputJsonValue,
-          address: (dto.address ?? {}) as Prisma.InputJsonValue,
-        },
-      });
+          voiceConfig: dto.voice_config ?? {},
+          address: dto.address ?? {},
+        })
+        .returning();
+      if (!row) throw new Error('branch insert returned no row');
 
-      await this.audit.record(tx, {
+      await this.audit.recordDrizzle(tx, {
         orgId,
         branchId: row.id,
         actorId,
         action: 'branch.created',
         entity: 'branches',
         entityId: row.id,
-        after: this.toBranch(row) as Prisma.InputJsonValue,
+        after: this.toBranch(row),
       });
 
       return this.toBranch(row);
@@ -106,42 +115,42 @@ export class TenancyService {
     dto: BranchUpdateDto,
     actorId: string,
   ): Promise<Record<string, unknown>> {
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const before = await tx.branch.findFirst({ where: { id: branchId } });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const [before] = await tx.select().from(branches).where(eq(branches.id, branchId)).limit(1);
       if (!before) throw notFound('Branch not found');
 
-      const row = await tx.branch.update({
-        where: { id: branchId },
-        data: {
+      const [row] = await tx
+        .update(branches)
+        .set({
           ...(dto.code ? { code: dto.code } : {}),
           ...(dto.name ? { name: dto.name } : {}),
           ...(dto.locale ? { locale: dto.locale } : {}),
           ...(dto.timezone ? { timezone: dto.timezone } : {}),
-          ...(dto.tax_rate ? { taxRate: new PrismaNs.Decimal(dto.tax_rate) } : {}),
-          ...(dto.service_charge_rate
-            ? { serviceChargeRate: new PrismaNs.Decimal(dto.service_charge_rate) }
-            : {}),
+          ...(dto.tax_rate ? { taxRate: dto.tax_rate } : {}),
+          ...(dto.service_charge_rate ? { serviceChargeRate: dto.service_charge_rate } : {}),
           ...(dto.voice_persona_name !== undefined
             ? { voicePersonaName: dto.voice_persona_name }
             : {}),
           ...(dto.voice_persona_avatar_url !== undefined
             ? { voicePersonaAvatarUrl: dto.voice_persona_avatar_url }
             : {}),
-          ...(dto.voice_config ? { voiceConfig: dto.voice_config as Prisma.InputJsonValue } : {}),
-          ...(dto.address ? { address: dto.address as Prisma.InputJsonValue } : {}),
+          ...(dto.voice_config ? { voiceConfig: dto.voice_config } : {}),
+          ...(dto.address ? { address: dto.address } : {}),
           ...(dto.is_active !== undefined ? { isActive: dto.is_active } : {}),
-        },
-      });
+        })
+        .where(eq(branches.id, branchId))
+        .returning();
+      if (!row) throw notFound('Branch not found');
 
-      await this.audit.record(tx, {
+      await this.audit.recordDrizzle(tx, {
         orgId,
         branchId: row.id,
         actorId,
         action: 'branch.updated',
         entity: 'branches',
         entityId: row.id,
-        before: this.toBranch(before) as Prisma.InputJsonValue,
-        after: this.toBranch(row) as Prisma.InputJsonValue,
+        before: this.toBranch(before),
+        after: this.toBranch(row),
       });
 
       return this.toBranch(row);
@@ -159,15 +168,20 @@ export class TenancyService {
     format: 'pdf' | 'png' | 'svg';
     publicBaseUrl: string;
   }): Promise<Record<string, unknown>> {
-    const { branch, tables } = await this.tenant.transactionFor(
+    const { branch, tables } = await this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: [input.branchId] },
       async (tx) => {
-        const branch = await tx.branch.findFirst({ where: { id: input.branchId } });
+        const [branch] = await tx
+          .select()
+          .from(branches)
+          .where(eq(branches.id, input.branchId))
+          .limit(1);
         if (!branch) throw notFound('Branch not found');
-        const tables = await tx.restaurantTable.findMany({
-          where: { branchId: input.branchId },
-          orderBy: { label: 'asc' },
-        });
+        const tables = await tx
+          .select()
+          .from(restaurantTables)
+          .where(eq(restaurantTables.branchId, input.branchId))
+          .orderBy(asc(restaurantTables.label));
         return { branch, tables };
       },
     );
@@ -231,13 +245,13 @@ export class TenancyService {
     name: string;
     locale: string;
     timezone: string;
-    taxRate: PrismaNs.Decimal;
-    serviceChargeRate: PrismaNs.Decimal;
+    taxRate: string;
+    serviceChargeRate: string;
     voicePersonaName: string | null;
     voicePersonaAvatarUrl: string | null;
-    voiceConfig: Prisma.JsonValue;
-    menuVersion: bigint;
-    address: Prisma.JsonValue;
+    voiceConfig: Record<string, unknown>;
+    menuVersion: number;
+    address: Record<string, unknown>;
     isActive: boolean;
   }): Record<string, unknown> {
     return {
@@ -260,7 +274,7 @@ export class TenancyService {
 
   /** Kept for callers that need localized branch copy (admin branch list). */
   branchName(branch: { nameI18n?: unknown; name: string }): string {
-    const i18n = asI18n((branch.nameI18n ?? null) as Prisma.JsonValue);
+    const i18n = asI18n(branch.nameI18n ?? null);
     return i18n.en ?? branch.name;
   }
 }

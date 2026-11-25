@@ -291,6 +291,39 @@ describe.skipIf(!enabled)('Hono guest read slice', () => {
     });
     expect(rbac.status).toBe(200);
 
+    // Ported settings writes (Drizzle upsert / role-matrix replace + audit).
+    const admin = await api<{ access_token: string }>('/s/auth/login', {
+      method: 'POST',
+      body: { email: 'admin@demo.rms', password: 'demo1234!' },
+    });
+    expect(admin.status).toBe(200);
+
+    const putSetting = await api<{ key: string; value: unknown }>('/a/settings/demo.integration', {
+      method: 'PUT',
+      token: admin.body.access_token,
+      body: { value: { enabled: true } },
+    });
+    expect(putSetting.status).toBe(200);
+    expect(putSetting.body).toEqual({ key: 'demo.integration', value: { enabled: true } });
+
+    const afterSetting = await api<{ settings: Array<{ key: string; value: unknown }> }>(
+      '/a/settings',
+      { token: managerToken },
+    );
+    expect(afterSetting.body.settings).toContainEqual({
+      key: 'demo.integration',
+      value: { enabled: true },
+    });
+
+    // Ported tenancy write path (Drizzle update + audit), idempotent on purpose.
+    const patchedBranch = await api<{ id: string; is_active: boolean }>(`/a/branches/${branchId}`, {
+      method: 'PATCH',
+      token: admin.body.access_token,
+      body: { is_active: true },
+    });
+    expect(patchedBranch.status).toBe(200);
+    expect(patchedBranch.body).toMatchObject({ id: branchId, is_active: true });
+
     const switched = await api<{ session_token: string; branch_id: string }>(
       `/a/branches/${branchId}/switch`,
       { token: managerToken },
