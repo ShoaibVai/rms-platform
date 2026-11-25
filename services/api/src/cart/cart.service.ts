@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import type { Cart, CartFilters, OrderSummary } from '@rms/shared-types';
 import {
   and,
@@ -73,7 +72,6 @@ const CART_TTL_SECONDS = 4 * 60 * 60;
  * ordering's `computeTotalsFromRows`, so the cart and the order agree to the cent.
  * The guest session always comes from the token claims, never from a body.
  */
-@Injectable()
 export class CartService {
   constructor(
     private readonly tenant: TenantService,

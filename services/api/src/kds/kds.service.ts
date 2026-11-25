@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import type {
   KdsTicket,
   KdsTicketsResponse,
@@ -18,7 +17,6 @@ import { OrderingService } from '../ordering/ordering.service.js';
  * through ordering's facade — it never touches `orders`/`order_items` directly.
  * The facade receives the Drizzle tenant transaction (ADR-011).
  */
-@Injectable()
 export class KdsService {
   constructor(
     private readonly tenant: TenantService,

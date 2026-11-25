@@ -1,8 +1,6 @@
-import { Inject, Injectable } from '@nestjs/common';
 import { Redis } from 'ioredis';
 import { sql } from '@rms/db/drizzle';
 import { z } from 'zod';
-import { REDIS } from '../config/tokens.js';
 import { CartService } from '../cart/cart.service.js';
 import type { CartScope } from '../cart/cart.service.js';
 import { OrderingService } from '../ordering/ordering.service.js';
@@ -53,10 +51,9 @@ export interface InternalSession {
  * `rms:cart:{sessionId}` is only deleted on checkout to drain pre-cutover state;
  * it is never read as an authority.
  */
-@Injectable()
 export class InternalCartService {
   constructor(
-    @Inject(REDIS) private readonly redis: Redis,
+    private readonly redis: Redis,
     private readonly cart: CartService,
     private readonly menu: MenuService,
     private readonly ordering: OrderingService,

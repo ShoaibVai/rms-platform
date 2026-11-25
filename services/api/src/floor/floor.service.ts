@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
 import {
   and,
   asc,
@@ -54,7 +53,6 @@ function shapeOf(value: string): 'square' | 'round' | 'rect' {
  * Every write runs on the Drizzle tenant transaction (ADR-011); facade methods
  * accept the caller's `Transaction` so the domain write and outbox commit once.
  */
-@Injectable()
 export class FloorService {
   constructor(
     private readonly tenant: TenantService,

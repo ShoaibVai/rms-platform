@@ -1,11 +1,8 @@
-import { Inject, Injectable } from '@nestjs/common';
-import type { OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Redis } from 'ioredis';
 import { isEventType } from '@rms/shared-types';
 import type { RealtimeEnvelope } from '@rms/shared-types';
 import { AppConfig } from '../config/app-config.service.js';
-import { REDIS } from '../config/tokens.js';
 import { AppLogger } from '../platform/logger.service.js';
 import { EVENTS_DLQ, EVENTS_STREAM } from './outbox-relay.service.js';
 import { RealtimeDispatcher } from './realtime.dispatcher.js';
@@ -17,8 +14,7 @@ import { RealtimeDispatcher } from './realtime.dispatcher.js';
  * clients dedupe by envelope `id`. Poison messages go to the DLQ instead of
  * stalling the group.
  */
-@Injectable()
-export class SocketEmitterService implements OnModuleInit, OnModuleDestroy {
+export class SocketEmitterService {
   private stream: Redis | null = null;
   private running = false;
   private readonly consumer = `api-${process.pid}-${randomUUID().slice(0, 8)}`;
@@ -29,12 +25,13 @@ export class SocketEmitterService implements OnModuleInit, OnModuleDestroy {
 
   constructor(
     private readonly config: AppConfig,
-    @Inject(REDIS) private readonly redis: Redis,
+    private readonly redis: Redis,
     private readonly dispatcher: RealtimeDispatcher,
     private readonly logger: AppLogger,
   ) {}
 
-  async onModuleInit(): Promise<void> {
+  /** Started by the composition root; disabled when `SOCKET_EMITTER_ENABLED=false`. */
+  async start(): Promise<void> {
     if (!this.config.env.SOCKET_EMITTER_ENABLED) {
       this.logger.log('socket emitter disabled for this process');
       return;
@@ -83,7 +80,7 @@ export class SocketEmitterService implements OnModuleInit, OnModuleDestroy {
     } while (cursor !== '0-0');
   }
 
-  async onModuleDestroy(): Promise<void> {
+  async stop(): Promise<void> {
     this.running = false;
     if (this.stream) {
       await this.stream.quit().catch(() => undefined);

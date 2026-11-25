@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import { auditLogs } from '@rms/db/drizzle';
 import type { Transaction } from '@rms/db/drizzle';
 
@@ -22,7 +21,6 @@ export interface AuditInput {
  * ADR-011: one transaction surface. Callers must write the audit row in the *same*
  * transaction as the mutation, so a rolled-back write never leaves an audit trail.
  */
-@Injectable()
 export class AuditService {
   async recordDrizzle(tx: Transaction, input: AuditInput): Promise<void> {
     await tx.insert(auditLogs).values({

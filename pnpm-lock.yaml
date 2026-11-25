@@ -388,15 +388,6 @@ importers:
       '@hono/zod-validator':
         specifier: 0.9.1
         version: 0.9.1(hono@4.13.21)(zod@3.25.76)
-      '@nestjs/common':
-        specifier: ^10.4.15
-        version: 10.4.22(class-transformer@0.5.1)(class-validator@0.14.4)(reflect-metadata@0.2.2)(rxjs@7.8.2)(supports-color@7.2.0)
-      '@nestjs/core':
-        specifier: ^10.4.15
-        version: 10.4.22(@nestjs/common@10.4.22(class-transformer@0.5.1)(class-validator@0.14.4)(reflect-metadata@0.2.2)(rxjs@7.8.2)(supports-color@7.2.0))(@nestjs/platform-express@10.4.22)(@nestjs/websockets@10.4.22)(reflect-metadata@0.2.2)(rxjs@7.8.2)
-      '@nestjs/jwt':
-        specifier: ^10.2.0
-        version: 10.2.0(@nestjs/common@10.4.22(class-transformer@0.5.1)(class-validator@0.14.4)(reflect-metadata@0.2.2)(rxjs@7.8.2)(supports-color@7.2.0))
       '@rms/db':
         specifier: workspace:*
         version: link:../../packages/db
@@ -409,12 +400,6 @@ importers:
       argon2:
         specifier: ^0.41.1
         version: 0.41.1
-      class-transformer:
-        specifier: ^0.5.1
-        version: 0.5.1
-      class-validator:
-        specifier: ^0.14.1
-        version: 0.14.4
       dotenv:
         specifier: ^16.6.1
         version: 16.6.1
@@ -430,9 +415,6 @@ importers:
       qrcode:
         specifier: ^1.5.4
         version: 1.5.4
-      reflect-metadata:
-        specifier: ^0.2.2
-        version: 0.2.2
       socket.io:
         specifier: ^4.8.1
         version: 4.8.4(supports-color@7.2.0)

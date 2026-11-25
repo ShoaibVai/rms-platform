@@ -1,12 +1,23 @@
-import { Injectable } from '@nestjs/common';
-import { JwtService } from '@nestjs/jwt';
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import type { KeyObject } from 'node:crypto';
+import {
+  createHash,
+  createHmac,
+  createPrivateKey,
+  createPublicKey,
+  randomBytes,
+  sign as cryptoSign,
+  timingSafeEqual,
+  verify as cryptoVerify,
+} from 'node:crypto';
 import { AppConfig } from '../config/app-config.service.js';
 import { unauthorized } from '../platform/problems.js';
 import type { GuestTokenPayload, RefreshTokenPayload, StaffTokenPayload } from './auth.types.js';
 
 const GUEST_TOKEN_TTL_SECONDS = 12 * 60 * 60;
 const GUEST_TOKEN_VERSION = 1;
+
+/** RS256 JWT header. A fixed literal keeps token formatting deterministic. */
+const JWT_HEADER = '{"alg":"RS256","typ":"JWT"}';
 
 function decodeBase64Pem(value: string): string {
   return Buffer.from(value, 'base64').toString('utf8');
@@ -16,6 +27,13 @@ function base64UrlEncode(value: Buffer | string): string {
   return Buffer.from(value).toString('base64url');
 }
 
+/** JWT compact serialization is exactly three segments; anything else is malformed. */
+function splitJwt(token: string): [string, string, string] {
+  const parts = token.split('.');
+  if (parts.length !== 3) throw new Error('malformed token');
+  return parts as [string, string, string];
+}
+
 /**
  * Token minting and verification (TEC-09).
  *
@@ -23,35 +41,22 @@ function base64UrlEncode(value: Buffer | string): string {
  * - Refresh: RS256 JWT + `typ: refresh`; revocation state lives in `refresh_tokens`.
  * - Guest: opaque HMAC token (table-scoped, no PII), invalid once the table frees.
  * - Internal: shared service token.
+ *
+ * RS256 is implemented directly on `node:crypto` (ADR-010 drops the Nest JWT
+ * wrapper): the platform only needs sign/verify with one key pair, and this keeps
+ * the crypto surface explicit and dependency-free.
  */
-@Injectable()
 export class TokenService {
   private readonly guestSecret: Buffer;
   private readonly serviceToken: Buffer;
+  private readonly privateKey: KeyObject;
+  private readonly publicKey: KeyObject;
 
-  constructor(
-    private readonly config: AppConfig,
-    private readonly jwt: JwtService,
-  ) {
+  constructor(private readonly config: AppConfig) {
     this.guestSecret = Buffer.from(config.env.GUEST_TOKEN_SECRET, 'utf8');
     this.serviceToken = Buffer.from(config.env.INTERNAL_SERVICE_TOKEN, 'utf8');
-  }
-
-  /** Exposed for the JwtModule so signing and verification share one key pair. */
-  static jwtOptions(config: AppConfig): {
-    privateKey: string;
-    publicKey: string;
-    signOptions: { algorithm: 'RS256'; issuer: string; expiresIn: number };
-  } {
-    return {
-      privateKey: decodeBase64Pem(config.env.JWT_PRIVATE_KEY),
-      publicKey: decodeBase64Pem(config.env.JWT_PUBLIC_KEY),
-      signOptions: {
-        algorithm: 'RS256',
-        issuer: config.env.JWT_ISSUER,
-        expiresIn: config.env.ACCESS_TOKEN_TTL_SECONDS,
-      },
-    };
+    this.privateKey = createPrivateKey(decodeBase64Pem(config.env.JWT_PRIVATE_KEY));
+    this.publicKey = createPublicKey(decodeBase64Pem(config.env.JWT_PUBLIC_KEY));
   }
 
   private get accessTtlSeconds(): number {
@@ -65,10 +70,7 @@ export class TokenService {
   async signStaffAccessToken(
     payload: Omit<StaffTokenPayload, 'typ'>,
   ): Promise<{ accessToken: string; expiresIn: number }> {
-    const accessToken = await this.jwt.signAsync(
-      { ...payload, typ: 'staff' },
-      { expiresIn: this.accessTtlSeconds },
-    );
+    const accessToken = this.signJwt({ ...payload, typ: 'staff' }, this.accessTtlSeconds);
     return { accessToken, expiresIn: this.accessTtlSeconds };
   }
 
@@ -77,9 +79,9 @@ export class TokenService {
     orgId: string,
   ): Promise<{ refreshToken: string; tokenHash: string; expiresAt: Date }> {
     const jti = randomBytes(18).toString('base64url');
-    const refreshToken = await this.jwt.signAsync(
+    const refreshToken = this.signJwt(
       { sub: staffId, org_id: orgId, typ: 'refresh', jti },
-      { expiresIn: this.refreshTtlSeconds },
+      this.refreshTtlSeconds,
     );
     return {
       refreshToken,
@@ -90,7 +92,7 @@ export class TokenService {
 
   async verifyStaffAccessToken(token: string): Promise<StaffTokenPayload> {
     try {
-      const payload = await this.jwt.verifyAsync<StaffTokenPayload>(token);
+      const payload = this.verifyJwt(token) as unknown as StaffTokenPayload;
       if (payload.typ !== 'staff' || !payload.sub || !payload.org_id) {
         throw new Error('unexpected token type');
       }
@@ -105,7 +107,7 @@ export class TokenService {
 
   async verifyRefreshToken(token: string): Promise<RefreshTokenPayload> {
     try {
-      const payload = await this.jwt.verifyAsync<RefreshTokenPayload>(token);
+      const payload = this.verifyJwt(token) as unknown as RefreshTokenPayload;
       if (payload.typ !== 'refresh' || !payload.sub || !payload.org_id || !payload.jti) {
         throw new Error('unexpected token type');
       }
@@ -179,6 +181,47 @@ export class TokenService {
 
   randomToken(bytes = 32): string {
     return randomBytes(bytes).toString('base64url');
+  }
+
+  private signJwt(payload: Record<string, unknown>, ttlSeconds: number): string {
+    const issuedAt = Math.floor(Date.now() / 1000);
+    const claims = {
+      iss: this.config.env.JWT_ISSUER,
+      iat: issuedAt,
+      exp: issuedAt + ttlSeconds,
+      ...payload,
+    };
+    const header = base64UrlEncode(JWT_HEADER);
+    const body = base64UrlEncode(JSON.stringify(claims));
+    const input = `${header}.${body}`;
+    const signature = cryptoSign('RSA-SHA256', Buffer.from(input, 'utf8'), this.privateKey);
+    return `${input}.${signature.toString('base64url')}`;
+  }
+
+  /** Signature + expiry check; every failure is a generic auth error to the caller. */
+  private verifyJwt(token: string): Record<string, unknown> {
+    const [encodedHeader, encodedPayload, encodedSignature] = splitJwt(token);
+
+    const header = JSON.parse(Buffer.from(encodedHeader, 'base64url').toString('utf8')) as {
+      alg?: unknown;
+    };
+    if (header.alg !== 'RS256') throw new Error('unexpected signing algorithm');
+
+    const signatureOk = cryptoVerify(
+      'RSA-SHA256',
+      Buffer.from(`${encodedHeader}.${encodedPayload}`, 'utf8'),
+      this.publicKey,
+      Buffer.from(encodedSignature, 'base64url'),
+    );
+    if (!signatureOk) throw new Error('signature mismatch');
+
+    const decoded: unknown = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8'));
+    if (decoded === null || typeof decoded !== 'object') throw new Error('empty payload');
+    const payload = decoded as Record<string, unknown>;
+    if (typeof payload.exp !== 'number' || payload.exp * 1000 <= Date.now()) {
+      throw new Error('expired token');
+    }
+    return payload;
   }
 
   private hmac(body: string): Buffer {

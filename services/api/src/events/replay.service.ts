@@ -1,11 +1,9 @@
-import { Inject, Injectable } from '@nestjs/common';
 import { and, asc, gt, inArray, isNull, or, sql } from '@rms/db/drizzle';
 import { outboxEvents } from '@rms/db/drizzle';
 import type { DatabaseClient } from '@rms/db/drizzle';
 import { REALTIME_EVENT, STATE_RESYNC } from '@rms/shared-types';
 import type { EventType, RealtimeEnvelope } from '@rms/shared-types';
 import type { Socket } from 'socket.io';
-import { DATABASE } from '../config/tokens.js';
 import { targetsForEvent } from './event-routing.js';
 
 const REPLAY_LIMIT = 500;
@@ -18,9 +16,8 @@ const REPLAY_LIMIT = 500;
  * `outbox_events` has no RLS policy (service-owned), so the replay reads with the
  * plain Drizzle client (ADR-011); room filtering happens below and in the gateway.
  */
-@Injectable()
 export class ReplayService {
-  constructor(@Inject(DATABASE) private readonly db: DatabaseClient) {}
+  constructor(private readonly db: DatabaseClient) {}
 
   async replay(socket: Socket, branches: string[]): Promise<void> {
     const auth = socket.handshake.auth as { last_event_id?: unknown };

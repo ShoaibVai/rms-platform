@@ -1,19 +1,12 @@
-import { IsEmail, IsString, MaxLength, MinLength } from 'class-validator';
-
-export class LoginDto {
-  @IsEmail()
-  @MaxLength(320)
-  email!: string;
-
-  @IsString()
-  @MinLength(8)
-  @MaxLength(200)
-  password!: string;
+/**
+ * Login/refresh payload types. Hono validates the body with zod; these interfaces
+ * only describe the shaped input the service facade accepts (ADR-010).
+ */
+export interface LoginDto {
+  email: string;
+  password: string;
 }
 
-export class RefreshDto {
-  @IsString()
-  @MinLength(20)
-  @MaxLength(4096)
-  refresh_token!: string;
+export interface RefreshDto {
+  refresh_token: string;
 }

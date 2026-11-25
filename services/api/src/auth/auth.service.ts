@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import argon2 from 'argon2';
 import {
   and,
@@ -37,7 +36,6 @@ export interface StaffSession {
  * rotate on every use and a revoked token presented again revokes the whole family
  * (reuse detection).
  */
-@Injectable()
 export class AuthService {
   /** Verified against when the email is unknown, so timing does not leak existence. */
   private decoyHashPromise: Promise<string> | null = null;

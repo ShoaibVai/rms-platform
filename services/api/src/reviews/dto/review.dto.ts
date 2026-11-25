@@ -1,24 +1,12 @@
-import { IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+export type ReviewStatus = 'new' | 'replied' | 'recovered' | 'closed';
 
-export class CreateReviewDto {
-  @IsInt()
-  @Min(1)
-  @Max(5)
-  rating!: number;
-
-  @IsOptional()
-  @IsString()
-  @MaxLength(2_000)
+export interface CreateReviewDto {
+  /** 1–5. */
+  rating: number;
   comment?: string;
 }
 
-export class UpdateReviewDto {
-  @IsOptional()
-  @IsIn(['new', 'replied', 'recovered', 'closed'])
-  status?: 'new' | 'replied' | 'recovered' | 'closed';
-
-  @IsOptional()
-  @IsString()
-  @MaxLength(2_000)
+export interface UpdateReviewDto {
+  status?: ReviewStatus;
   recovery_note?: string | null;
 }

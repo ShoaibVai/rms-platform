@@ -1,5 +1,4 @@
 import { generateKeyPairSync } from 'node:crypto';
-import { JwtService } from '@nestjs/jwt';
 import { describe, expect, it } from 'vitest';
 import { AppConfig } from '../config/app-config.service.js';
 import type { Env } from '../config/env.js';
@@ -39,7 +38,7 @@ function buildService(): TokenService {
   };
 
   const config = new AppConfig(env);
-  return new TokenService(config, new JwtService(TokenService.jwtOptions(config)));
+  return new TokenService(config);
 }
 
 const STAFF = '00000000-0000-4000-8000-000000000204';

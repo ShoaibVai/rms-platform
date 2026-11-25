@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
 import {
   and,
   asc,
@@ -122,7 +121,6 @@ function estimatePrep(row: OrderBaseRow & { items?: OrderRow['items'] }): number
  * transaction. Money is Decimal internally and string on the wire; line snapshots are
  * immutable once written. Every transaction is the Drizzle tenant surface (ADR-011).
  */
-@Injectable()
 export class OrderingService {
   constructor(
     private readonly tenant: TenantService,

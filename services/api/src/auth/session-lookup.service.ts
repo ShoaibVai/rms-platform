@@ -1,9 +1,7 @@
-import { Inject, Injectable } from '@nestjs/common';
 import { sql } from '@rms/db/drizzle';
 import type { DatabaseClient } from '@rms/db/drizzle';
 import { z } from 'zod';
 import { PERMISSION_KEYS, ROLES } from '@rms/shared-types';
-import { DATABASE } from '../config/tokens.js';
 import type { AuthLookup, GuestSessionLookup } from './auth.types.js';
 
 const guestLookupSchema = z.object({
@@ -38,9 +36,8 @@ const authLookupSchema = z.object({
  * them until `rms.org_id` / `rms.branch_ids` are set (ADR-004). These functions are
  * the only unauthenticated read paths and return the minimum required fields.
  */
-@Injectable()
 export class SessionLookupService {
-  constructor(@Inject(DATABASE) private readonly db: DatabaseClient) {}
+  constructor(private readonly db: DatabaseClient) {}
 
   async guestByQrToken(qrToken: string): Promise<GuestSessionLookup | null> {
     const result = await this.db.execute<{ lookup: unknown }>(

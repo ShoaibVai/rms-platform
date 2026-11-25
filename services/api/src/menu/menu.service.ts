@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import {
   and,
   asc,
@@ -106,7 +105,6 @@ interface ModifierJoinRow {
  * so availability rules live in exactly one place. Numeric columns arrive as
  * decimal strings, so every calculation goes through `Decimal` (ADR-011).
  */
-@Injectable()
 export class MenuService {
   constructor(
     private readonly tenant: TenantService,

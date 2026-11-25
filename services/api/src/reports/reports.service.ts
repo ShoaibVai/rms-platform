@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import {
   and,
   branchInventory,
@@ -62,7 +61,6 @@ function row(
 }
 
 /** MGT-09/17/18: sales breakdowns and the voice funnel (read-only). */
-@Injectable()
 export class ReportsService {
   constructor(private readonly tenant: TenantService) {}
 

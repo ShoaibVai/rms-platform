@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import { and, asc, eq, gte, guests, lt, reservations, restaurantTables } from '@rms/db/drizzle';
 import type { Transaction } from '@rms/db/drizzle';
 import { AuditService } from '../audit/audit.service.js';
@@ -39,7 +38,6 @@ interface ReservationSelectRow {
 }
 
 /** MGT-05: reservations with the SQL partial unique index as the double-booking guard. */
-@Injectable()
 export class ReservationsService {
   constructor(
     private readonly tenant: TenantService,

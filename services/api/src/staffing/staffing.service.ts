@@ -1,6 +1,5 @@
 import argon2 from 'argon2';
 import { randomBytes } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
 import {
   and,
   asc,
@@ -54,7 +53,6 @@ function clockTime(value: string): string {
 }
 
 /** MGT-06/07: schedules, time clock and payroll preview (hours + tips). */
-@Injectable()
 export class StaffingService {
   constructor(
     private readonly tenant: TenantService,

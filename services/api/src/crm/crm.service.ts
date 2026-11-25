@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import {
   and,
   asc,
@@ -77,7 +76,6 @@ interface GuestRow {
 }
 
 /** MGT-11/12: guest profiles, spend history and the loyalty ledger. */
-@Injectable()
 export class CrmService {
   constructor(
     private readonly tenant: TenantService,

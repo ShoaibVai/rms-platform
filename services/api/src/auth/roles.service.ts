@@ -1,8 +1,6 @@
-import { Inject, Injectable } from '@nestjs/common';
 import { and, eq, inArray, rolePermissions, roles as rolesTable } from '@rms/db/drizzle';
 import { Redis } from 'ioredis';
 import type { PermissionKey, RoleKey } from '@rms/shared-types';
-import { REDIS } from '../config/tokens.js';
 import { TenantService } from '../platform/tenant.service.js';
 
 const CACHE_TTL_SECONDS = 60;
@@ -14,10 +12,9 @@ const CACHE_TTL_SECONDS = 60;
  * are read from `role_permissions` and cached briefly in Redis. A revoked permission
  * therefore takes effect within 60 s, and RLS still guards the data immediately.
  */
-@Injectable()
 export class RolesService {
   constructor(
-    @Inject(REDIS) private readonly redis: Redis,
+    private readonly redis: Redis,
     private readonly tenant: TenantService,
   ) {}
 

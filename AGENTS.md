@@ -9,7 +9,8 @@ Operating guide for humans and AI agents. Read this before changing code.
 > Hono, Drizzle ORM and a shared Vercel AI SDK agent. Stages 0–3 are green and
 > `packages/db` is Drizzle-only: Prisma has been removed, so `@rms/db` and
 > `@rms/db/drizzle` both resolve to the Drizzle surface. Do not add Prisma
-> models or Nest HTTP code; only the Nest DI container remains.
+> models or Nest code; the API has a hand-written composition root
+> (`services/api/src/hono/container.ts`) and no DI framework.
 
 ---
 
@@ -129,7 +130,7 @@ voice-gateway ──service token──> api /i          (never touches the data
 | Runtime         | Node.js 22 LTS                               | one version via `.nvmrc`                                          |
 | Package manager | pnpm 11 workspaces                           | one lockfile; no npm/yarn mixing                                  |
 | Language        | TypeScript 5.x, `strict`                     | no `any` in exported contracts                                    |
-| API             | Hono 4 modular monolith                      | ADR-001 + ADR-010; Nest DI container is transitional              |
+| API             | Hono 4 modular monolith                      | ADR-001 + ADR-010; no Nest — hand-written composition root        |
 | ORM             | Drizzle ORM 0.45                             | ADR-011; Drizzle only, Prisma removed                             |
 | Database        | PostgreSQL 16                                | RLS required (ADR-004); policies stay SQL                         |
 | Cache / bus     | Redis 7                                      | streams, BullMQ, socket adapter, FSM                              |
@@ -154,13 +155,13 @@ refresh with `npx skills add <owner/repo@skill> -a opencode -y`; never edit the 
 files by hand. Load the matching `SKILL.md` before starting work — they are inputs, not
 optional reading.
 
-| Skill                       | Load when                                                                           |
-| --------------------------- | ----------------------------------------------------------------------------------- |
-| `nestjs-best-practices`     | any `services/api` module, DI provider, guard, interceptor, gateway, testing module |
-| `typescript-best-practices` | types/contracts, generics, narrowing, module boundaries                             |
-| `vitest`                    | unit, contract and integration tests; mocks, fixtures, fake timers                  |
-| `security-best-practices`   | auth, RBAC, tokens, input validation, webhooks, rate limits, secrets                |
-| `playwright-core`           | browser E2E (Phase 4, seeded staging only)                                          |
+| Skill                       | Load when                                                                     |
+| --------------------------- | ----------------------------------------------------------------------------- |
+| `nestjs-best-practices`     | retired for `services/api` (no Nest); kept in the lockfile for reference only |
+| `typescript-best-practices` | types/contracts, generics, narrowing, module boundaries                       |
+| `vitest`                    | unit, contract and integration tests; mocks, fixtures, fake timers            |
+| `security-best-practices`   | auth, RBAC, tokens, input validation, webhooks, rate limits, secrets          |
+| `playwright-core`           | browser E2E (Phase 4, seeded staging only)                                    |
 
 Rules:
 
@@ -481,11 +482,12 @@ same durable cart. `worker-kot-print` also consumes `print.requested` and drives
 job `queued → printed/partial/failed` (including reprints); `voice-gateway-cart` is
 a documented group with no consumer yet.
 `dist/hono/main.js` is the only API entrypoint and owns live fan-out
-(`HONO_SOCKET_EMITTER` defaults to `true`). The Nest HTTP layer has been deleted:
-no controllers, guards, decorators, filters, interceptors, middleware or gateways
-remain, and `NestFactory.createApplicationContext(AppModule)` in
-`hono/container.ts` is the only Nest usage — a transitional DI container for the
-Drizzle/RLS services. Stage 5 (PWA alignment) is not started.
+(`HONO_SOCKET_EMITTER` defaults to `true`). There is no Nest code anywhere:
+no modules, controllers, guards, decorators or DI container.
+`hono/container.ts` is a hand-written composition root that constructs every
+service with `new` in dependency order, starts the outbox relay and socket
+emitter, and stops them (plus Redis and the Drizzle pool) in `close()`.
+Stage 5 (PWA alignment) is not started.
 
 ---
 

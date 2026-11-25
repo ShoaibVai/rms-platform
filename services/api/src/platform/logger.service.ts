@@ -1,5 +1,3 @@
-import { Injectable } from '@nestjs/common';
-import type { LoggerService } from '@nestjs/common';
 import pino from 'pino';
 import { AppConfig } from '../config/app-config.service.js';
 import { currentRequestContext } from './request-context.js';
@@ -9,8 +7,7 @@ import { currentRequestContext } from './request-context.js';
  * Every line carries requestId/traceId when inside a request, and card/credential
  * fields are redacted before serialization (TEC-09).
  */
-@Injectable()
-export class AppLogger implements LoggerService {
+export class AppLogger {
   private readonly logger: pino.Logger;
 
   constructor(config: AppConfig) {
@@ -73,7 +70,7 @@ export class AppLogger implements LoggerService {
     return JSON.stringify(message);
   }
 
-  /** Nest passes a trailing context string and (for error) a stack. */
+  /** Callers may pass a trailing context string and, for errors, a stack. */
   private extras(optionalParams: unknown[]): Record<string, unknown> {
     const extras: Record<string, unknown> = {};
     const strings = optionalParams.filter((value): value is string => typeof value === 'string');

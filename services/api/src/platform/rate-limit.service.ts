@@ -1,6 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
 import { Redis } from 'ioredis';
-import { REDIS } from '../config/tokens.js';
 
 export interface RateLimitResult {
   allowed: boolean;
@@ -13,9 +11,8 @@ export interface RateLimitResult {
  * the socket adapter and queues; a token bucket buys nothing at this scale and the
  * fixed window is trivially auditable.
  */
-@Injectable()
 export class RateLimitService {
-  constructor(@Inject(REDIS) private readonly redis: Redis) {}
+  constructor(private readonly redis: Redis) {}
 
   async consume(key: string, limit: number, windowSeconds: number): Promise<RateLimitResult> {
     const redisKey = `rms:rl:${key}`;

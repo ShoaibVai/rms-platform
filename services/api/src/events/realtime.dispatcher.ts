@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import { REALTIME_EVENT } from '@rms/shared-types';
 import type { RealtimeEnvelope } from '@rms/shared-types';
 import { apiMetrics } from '../platform/metrics.js';
@@ -6,7 +5,6 @@ import { targetsForEvent } from './event-routing.js';
 import { RealtimeRegistry } from './realtime.registry.js';
 
 /** Fan-out one committed event to every room that must see it (docs/contracts/02). */
-@Injectable()
 export class RealtimeDispatcher {
   constructor(private readonly registry: RealtimeRegistry) {}
 

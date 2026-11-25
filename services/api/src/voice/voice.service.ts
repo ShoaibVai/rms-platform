@@ -1,4 +1,3 @@
-import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
 import {
   VOICE_DEFAULT_RETENTION_DAYS,
@@ -38,7 +37,6 @@ import {
 import type { DatabaseClient, Transaction } from '@rms/db/drizzle';
 import { AuditService } from '../audit/audit.service.js';
 import { TokenService } from '../auth/token.service.js';
-import { DATABASE } from '../config/tokens.js';
 import { OutboxService } from '../events/outbox.service.js';
 import { MenuService } from '../menu/menu.service.js';
 import { badRequest, conflict, forbidden, notFound, unauthorized } from '../platform/problems.js';
@@ -101,10 +99,9 @@ function parseOrBadRequest<S extends z.ZodTypeAny>(
   return parsed.data;
 }
 
-@Injectable()
 export class VoiceService {
   constructor(
-    @Inject(DATABASE) private readonly db: DatabaseClient,
+    private readonly db: DatabaseClient,
     private readonly tokens: TokenService,
     private readonly tenant: TenantService,
     private readonly menu: MenuService,

@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import {
   and,
   branchInventory,
@@ -25,7 +24,6 @@ import type {
 } from './dto/procurement.dto.js';
 
 /** MGT-08 / SCR-13: suppliers, purchase orders and goods receipts. */
-@Injectable()
 export class ProcurementService {
   constructor(
     private readonly tenant: TenantService,

@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import {
   and,
   asc,
@@ -53,7 +52,6 @@ interface RecipeLineRow {
 }
 
 /** MGT-03 / UI-34: recipes, plate cost and margin. */
-@Injectable()
 export class RecipesService {
   constructor(
     private readonly tenant: TenantService,

@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import {
   and,
   asc,
@@ -25,7 +24,6 @@ interface RoleMatrixRow {
 }
 
 /** SCR-17 / UI-32: settings, role matrix and integration status. */
-@Injectable()
 export class SettingsService {
   constructor(
     private readonly tenant: TenantService,

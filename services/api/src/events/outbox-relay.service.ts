@@ -1,11 +1,8 @@
-import { Inject, Injectable } from '@nestjs/common';
-import type { OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { asc, inArray, isNull } from '@rms/db/drizzle';
 import { outboxEvents } from '@rms/db/drizzle';
 import type { DatabaseClient } from '@rms/db/drizzle';
 import { Redis } from 'ioredis';
 import { AppConfig } from '../config/app-config.service.js';
-import { DATABASE, REDIS } from '../config/tokens.js';
 import { AppLogger } from '../platform/logger.service.js';
 
 export const EVENTS_STREAM = 'rms:events';
@@ -20,19 +17,19 @@ export const SOCKET_GROUP = 'api-sockets';
  * `outbox_events` is service-owned and has no RLS policy, so the relay reads it with
  * the plain Drizzle client (ADR-011) rather than a tenant transaction.
  */
-@Injectable()
-export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
+export class OutboxRelayService {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
 
   constructor(
     private readonly config: AppConfig,
-    @Inject(DATABASE) private readonly db: DatabaseClient,
-    @Inject(REDIS) private readonly redis: Redis,
+    private readonly db: DatabaseClient,
+    private readonly redis: Redis,
     private readonly logger: AppLogger,
   ) {}
 
-  onModuleInit(): void {
+  /** Started by the composition root; a no-op when the worker owns the relay. */
+  start(): void {
     if (!this.config.env.OUTBOX_RELAY_IN_API) {
       this.logger.log('outbox relay disabled (worker owns it)');
       return;
@@ -43,7 +40,7 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     void this.tick();
   }
 
-  onModuleDestroy(): void {
+  stop(): void {
     this.running = false;
     if (this.timer) clearInterval(this.timer);
   }

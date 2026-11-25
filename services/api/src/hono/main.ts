@@ -1,4 +1,3 @@
-import 'reflect-metadata';
 import 'dotenv/config';
 import { pathToFileURL } from 'node:url';
 import type { Server as HttpServer } from 'node:http';
@@ -8,9 +7,9 @@ import { createHonoContainer } from './container.js';
 import { attachRealtime } from './realtime.js';
 
 /**
- * Hono entrypoint — the only API process. It serves REST + Socket.IO, and the
- * Nest DI container is created inside `createHonoContainer` only to resolve the
- * existing Drizzle/RLS services.
+ * Hono entrypoint — the only API process. It serves REST + Socket.IO;
+ * `createHonoContainer` is a hand-written composition root that wires the
+ * Drizzle/RLS service facades together (ADR-010).
  */
 export async function startHono(): Promise<void> {
   const container = await createHonoContainer();

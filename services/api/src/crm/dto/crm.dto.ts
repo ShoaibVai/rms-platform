@@ -1,39 +1,18 @@
-import { IsBoolean, IsIn, IsInt, IsOptional, IsString, MaxLength } from 'class-validator';
+export type GuestSegment = 'new' | 'regular' | 'lapsed' | 'vip';
 
-export class GuestListQueryDto {
-  @IsOptional()
-  @IsIn(['new', 'regular', 'lapsed', 'vip'])
-  segment?: 'new' | 'regular' | 'lapsed' | 'vip';
-
-  @IsOptional()
-  @IsInt()
+export interface GuestListQueryDto {
+  segment?: GuestSegment;
   limit?: number;
-
-  @IsOptional()
-  @IsString()
   cursor?: string;
 }
 
-export class GuestUpdateDto {
-  @IsOptional()
-  @IsString()
-  @MaxLength(2_000)
+export interface GuestUpdateDto {
   notes?: string | null;
-
-  @IsOptional()
-  @IsIn(['new', 'regular', 'lapsed', 'vip'])
-  segment?: 'new' | 'regular' | 'lapsed' | 'vip';
-
-  @IsOptional()
-  @IsBoolean()
+  segment?: GuestSegment;
   consent_contact?: boolean;
 }
 
-export class LoyaltyAdjustDto {
-  @IsInt()
-  delta!: number;
-
-  @IsString()
-  @MaxLength(300)
-  reason!: string;
+export interface LoyaltyAdjustDto {
+  delta: number;
+  reason: string;
 }

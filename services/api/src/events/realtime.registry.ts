@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import type { Namespace } from 'socket.io';
 import { REALTIME_EVENT } from '@rms/shared-types';
 
@@ -10,7 +9,6 @@ function asNamespace(server: unknown, namespace: string): Namespace {
 }
 
 /** Keeps the Socket.IO namespace instances so `events/` is the only emitter (ADR-002). */
-@Injectable()
 export class RealtimeRegistry {
   private readonly servers = new Map<string, Namespace>();
 

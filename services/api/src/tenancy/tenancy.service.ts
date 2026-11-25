@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import QRCode from 'qrcode';
 import { z } from 'zod';
 import {
@@ -24,7 +23,6 @@ const localeSchema = z.enum(['en', 'bn']);
  * Tenancy / branch administration (MGT-10, ADR-004). Branch switching itself is a
  * re-scoped token issued by `auth/`, not a mutation here.
  */
-@Injectable()
 export class TenancyService {
   constructor(
     private readonly tenant: TenantService,

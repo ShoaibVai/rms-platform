@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { guestSessions } from '@rms/db/drizzle';
 import { localeSchema } from '@rms/shared-types';
@@ -13,7 +12,6 @@ import { TokenService } from '../auth/token.service.js';
  * The lookup runs through a SECURITY DEFINER function because no tenant context
  * exists yet; the session row is then created under a branch-scoped transaction.
  */
-@Injectable()
 export class QrService {
   constructor(
     private readonly lookup: SessionLookupService,

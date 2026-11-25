@@ -1,7 +1,5 @@
-import { Inject, Injectable } from '@nestjs/common';
 import type { DatabaseClient, TenantContext, Transaction } from '@rms/db/drizzle';
 import { withTenant as withDrizzleTenant } from '@rms/db/drizzle';
-import { DATABASE } from '../config/tokens.js';
 import { currentRequestContext } from './request-context.js';
 import { forbidden } from './problems.js';
 
@@ -12,9 +10,8 @@ import { forbidden } from './problems.js';
  * `rms.org_id` / `rms.branch_ids` settings come from verified token claims and are
  * transaction-local. A missing tenant is a programming error, not an empty result.
  */
-@Injectable()
 export class TenantService {
-  constructor(@Inject(DATABASE) private readonly db: DatabaseClient) {}
+  constructor(private readonly db: DatabaseClient) {}
 
   /** Drizzle client for non-transactional reads that still need RLS (rare). */
   get drizzle(): DatabaseClient {

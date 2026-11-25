@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { Inject, Injectable } from '@nestjs/common';
 import {
   and,
   asc,
@@ -20,7 +19,6 @@ import {
   type PaymentMethod,
 } from '@rms/shared-types';
 import { AppConfig } from '../config/app-config.service.js';
-import { DATABASE } from '../config/tokens.js';
 import { AuditService } from '../audit/audit.service.js';
 import { OutboxService } from '../events/outbox.service.js';
 import { OrderingService } from '../ordering/ordering.service.js';
@@ -64,7 +62,6 @@ const PROVIDER_FOR_METHOD: Record<'card' | 'upi_qr' | 'wallet', 'stripe' | 'razo
  * idempotency uses the same Drizzle client: `webhook_events` has no tenant scope
  * and is outside the ordering cluster.
  */
-@Injectable()
 export class PaymentsService {
   private readonly adapters: PaymentAdapters;
 
@@ -75,7 +72,7 @@ export class PaymentsService {
     private readonly outbox: OutboxService,
     private readonly audit: AuditService,
     private readonly logger: AppLogger,
-    @Inject(DATABASE) private readonly db: DatabaseClient,
+    private readonly db: DatabaseClient,
   ) {
     this.adapters = createAdapters(config);
   }

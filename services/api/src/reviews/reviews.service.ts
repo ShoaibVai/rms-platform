@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import { and, desc, eq, guests, orders, reviews } from '@rms/db/drizzle';
 import type { Transaction } from '@rms/db/drizzle';
 import { AuditService } from '../audit/audit.service.js';
@@ -41,7 +40,6 @@ interface ReviewSelectRow {
 }
 
 /** CUS-05/MGT-13: one review per order, unified inbox with a private recovery note. */
-@Injectable()
 export class ReviewsService {
   constructor(
     private readonly tenant: TenantService,

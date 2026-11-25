@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import type { EventType } from '@rms/shared-types';
 import { eventPayloadSchemas } from '@rms/shared-types';
 import { outboxEvents } from '@rms/db/drizzle';
@@ -23,7 +22,6 @@ export interface OutboxInput<K extends EventType = EventType> {
  * ADR-011: there is one transaction surface — the Drizzle `Transaction` that
  * `TenantService.drizzleTransactionFor` provides.
  */
-@Injectable()
 export class OutboxService {
   async appendDrizzle(tx: Transaction, input: OutboxInput): Promise<bigint> {
     const parsed = this.validate(input);

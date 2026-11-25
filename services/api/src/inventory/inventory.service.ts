@@ -1,4 +1,3 @@
-import { Injectable } from '@nestjs/common';
 import {
   and,
   branchInventory,
@@ -29,7 +28,6 @@ function qty(value: Decimal | string | number): string {
 }
 
 /** MGT-02: ingredient-level stock, adjustments, waste and the movement ledger. */
-@Injectable()
 export class InventoryService {
   constructor(
     private readonly tenant: TenantService,
