@@ -37,8 +37,8 @@ pnpm db:migrate && pnpm db:seed
 For a throwaway local verify without Docker:
 
 ```bash
-createdb rms_sql && createdb rms_prisma
+createdb rms_sql && createdb rms_drizzle
 DATABASE_URL=postgresql://…/rms_sql pnpm --filter @rms/db exec tsx scripts/apply-sql.ts ../../docs/data/schema.sql
-MIGRATE_DATABASE_URL=postgresql://…/rms_prisma pnpm db:migrate
-PARITY_SQL_URL=… PARITY_PRISMA_URL=… pnpm db:parity
+MIGRATE_DATABASE_URL=postgresql://…/rms_drizzle pnpm db:migrate
+PARITY_SQL_URL=… PARITY_DRIZZLE_URL=… pnpm db:parity
 ```

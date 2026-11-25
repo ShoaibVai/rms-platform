@@ -37,7 +37,7 @@ jobs:
       DATABASE_URL: postgresql://rms_app:rms_app_dev@localhost:5432/rms
       DATABASE_URL_APP: postgresql://rms_app:rms_app_dev@localhost:5432/rms
       PARITY_SQL_URL: postgresql://rms_owner:rms_owner@localhost:5432/rms_sql
-      PARITY_PRISMA_URL: postgresql://rms_owner:rms_owner@localhost:5432/rms_prisma
+      PARITY_DRIZZLE_URL: postgresql://rms_owner:rms_owner@localhost:5432/rms_drizzle
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -49,9 +49,10 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
 
-      - name: Lint, typecheck, contract tests, build
+      - name: Lint, typecheck, format, tests, build
         run: |
           pnpm lint
+          pnpm format:check
           pnpm typecheck
           pnpm test
           pnpm build
@@ -78,7 +79,7 @@ jobs:
         run: |
           bash infra/postgres/init/00-roles.sh
           psql -h localhost -U rms_owner -d postgres -c 'CREATE DATABASE rms_sql'
-          psql -h localhost -U rms_owner -d postgres -c 'CREATE DATABASE rms_prisma'
+          psql -h localhost -U rms_owner -d postgres -c 'CREATE DATABASE rms_drizzle'
 
       - name: Migrate and seed (twice, must be idempotent)
         run: |
@@ -89,10 +90,21 @@ jobs:
       - name: RLS gate
         run: DATABASE_URL="$MIGRATE_DATABASE_URL" pnpm db:lint-rls
 
+      - name: Schema drift gate (no ungenerated Drizzle changes)
+        run: pnpm db:drift
+
+      - name: Fresh-database baseline (migrations + RLS/functions smoke)
+        run: pnpm db:baseline:verify
+
+      - name: Generated schema is current
+        run: |
+          pnpm db:schema:export
+          git diff --exit-code docs/data/schema.sql
+
       - name: Schema parity gate
         run: |
           DATABASE_URL="$PARITY_SQL_URL" pnpm --filter @rms/db exec tsx scripts/apply-sql.ts ../../docs/data/schema.sql
-          MIGRATE_DATABASE_URL="$PARITY_PRISMA_URL" DATABASE_URL="$PARITY_PRISMA_URL" pnpm db:migrate
+          MIGRATE_DATABASE_URL="$PARITY_DRIZZLE_URL" DATABASE_URL="$PARITY_DRIZZLE_URL" pnpm db:migrate
           pnpm db:parity
 
       - name: Integration tests (real Postgres, RLS as rms_app)
@@ -108,5 +120,14 @@ jobs:
         run: pnpm exec playwright test
         env:
           E2E_API_PORT: 3110
+          HONO_SOCKET_EMITTER: 'true'
           # No worker in the E2E stack: the api relays outbox → stream → socket.
           OUTBOX_RELAY_IN_API: 'true'
+
+  image:
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the API image
+        run: docker build -f services/api/Dockerfile -t rms-api:ci .

@@ -3,7 +3,7 @@
  * The two databases must expose the same public tables, columns, constraints
  * and indexes. Run against two throwaway databases:
  *
- *   PARITY_SQL_URL=... PARITY_PRISMA_URL=... pnpm db:parity
+ *   PARITY_SQL_URL=... PARITY_DRIZZLE_URL=... pnpm db:parity
  */
 import './load-env.js';
 import { Client } from 'pg';
@@ -12,7 +12,7 @@ interface Diff {
   kind: string;
   key: string;
   sql: string;
-  prisma: string;
+  drizzle: string;
 }
 
 function requireEnv(name: string): string {
@@ -25,7 +25,7 @@ function requireEnv(name: string): string {
 }
 
 const sqlUrl = requireEnv('PARITY_SQL_URL');
-const prismaUrl = requireEnv('PARITY_PRISMA_URL');
+const drizzleUrl = requireEnv('PARITY_DRIZZLE_URL');
 
 async function collect(url: string) {
   const client = new Client({ connectionString: url, options: '-c client_encoding=UTF8' });
@@ -83,26 +83,26 @@ function compare(kind: string, left: Map<string, string>, right: Map<string, str
   for (const [key, value] of left) {
     const other = right.get(key);
     if (other === undefined) {
-      diffs.push({ kind, key, sql: value, prisma: '<missing>' });
+      diffs.push({ kind, key, sql: value, drizzle: '<missing>' });
     } else if (other !== value) {
-      diffs.push({ kind, key, sql: value, prisma: other });
+      diffs.push({ kind, key, sql: value, drizzle: other });
     }
   }
   for (const [key, value] of right) {
     if (!left.has(key)) {
-      diffs.push({ kind, key, sql: '<missing>', prisma: value });
+      diffs.push({ kind, key, sql: '<missing>', drizzle: value });
     }
   }
   return diffs;
 }
 
 const sql = await collect(sqlUrl);
-const prisma = await collect(prismaUrl);
+const drizzle = await collect(drizzleUrl);
 
 const diffs = [
-  ...compare('column', sql.columns, prisma.columns),
-  ...compare('constraint', sql.constraints, prisma.constraints),
-  ...compare('index', sql.indexes, prisma.indexes),
+  ...compare('column', sql.columns, drizzle.columns),
+  ...compare('constraint', sql.constraints, drizzle.constraints),
+  ...compare('index', sql.indexes, drizzle.indexes),
 ];
 
 if (diffs.length > 0) {
@@ -110,7 +110,7 @@ if (diffs.length > 0) {
   for (const diff of diffs.slice(0, 50)) {
     console.error(`\n[${diff.kind}] ${diff.key}`);
     console.error(`  sql:    ${diff.sql}`);
-    console.error(`  prisma: ${diff.prisma}`);
+    console.error(`  drizzle: ${diff.drizzle}`);
   }
   if (diffs.length > 50) console.error(`\n… ${diffs.length - 50} more`);
   process.exit(1);
