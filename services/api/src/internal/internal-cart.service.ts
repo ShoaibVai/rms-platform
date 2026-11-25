@@ -1,14 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { Inject, Injectable } from '@nestjs/common';
-import type { PrismaClient } from '@prisma/client';
-import { Prisma as PrismaNs } from '@prisma/client';
+import { Decimal, money, sql } from '@rms/db/drizzle';
 import { Redis } from 'ioredis';
 import { z } from 'zod';
-import { PRISMA, REDIS } from '../config/tokens.js';
+import { REDIS } from '../config/tokens.js';
 import { computeTotalsFromRows } from '../ordering/ordering.service.js';
 import { MenuService } from '../menu/menu.service.js';
 import { OrderingService } from '../ordering/ordering.service.js';
-import { money } from '../platform/money.js';
 import { TenantService } from '../platform/tenant.service.js';
 import { notFound } from '../platform/problems.js';
 import type {
@@ -67,7 +65,6 @@ interface StoredCart {
 @Injectable()
 export class InternalCartService {
   constructor(
-    @Inject(PRISMA) private readonly prisma: PrismaClient,
     @Inject(REDIS) private readonly redis: Redis,
     private readonly menu: MenuService,
     private readonly ordering: OrderingService,
@@ -75,10 +72,10 @@ export class InternalCartService {
   ) {}
 
   async resolveSession(sessionId: string): Promise<InternalSession> {
-    const rows = await this.prisma.$queryRaw<Array<{ lookup: unknown }>>`
-      SELECT rms_guest_session_lookup_by_id(${sessionId}::uuid) AS lookup
-    `;
-    const raw = rows[0]?.lookup;
+    const result = await this.tenant.drizzle.execute<{ lookup: unknown }>(
+      sql`SELECT rms_guest_session_lookup_by_id(${sessionId}::uuid) AS lookup`,
+    );
+    const raw = result.rows[0]?.lookup;
     if (raw === null || raw === undefined) throw notFound('Guest session not found');
     const parsed = sessionLookupSchema.parse(raw);
     return {
@@ -101,7 +98,7 @@ export class InternalCartService {
 
   async addItem(dto: CartAddItemDto): Promise<Record<string, unknown>> {
     const session = await this.resolveSession(dto.guest_session_id);
-    const resolved = await this.tenant.transactionFor(
+    const resolved = await this.tenant.drizzleTransactionFor(
       { orgId: session.orgId, branchIds: [session.branchId] },
       (tx) =>
         this.menu.resolveForOrder(tx, session.orgId, session.branchId, [
@@ -254,11 +251,11 @@ export class InternalCartService {
   private cartResponse(session: InternalSession, cart: StoredCart): Record<string, unknown> {
     const totals = computeTotalsFromRows(
       cart.items.map((item) => ({
-        unitPriceSnapshot: new PrismaNs.Decimal(item.unit_price),
+        unitPriceSnapshot: new Decimal(item.unit_price),
         qty: item.qty,
       })),
-      new PrismaNs.Decimal(session.taxRate),
-      new PrismaNs.Decimal(session.serviceChargeRate),
+      new Decimal(session.taxRate),
+      new Decimal(session.serviceChargeRate),
     );
 
     return {

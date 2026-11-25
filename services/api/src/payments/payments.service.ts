@@ -1,8 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import { Inject, Injectable } from '@nestjs/common';
-import type { Payment } from '@prisma/client';
-import { Prisma as PrismaNs } from '@prisma/client';
 import type { PrismaClient } from '@prisma/client';
+import {
+  and,
+  asc,
+  branchPaymentMethods,
+  Decimal,
+  eq,
+  gte,
+  money,
+  orders,
+  payments as paymentsTable,
+  restaurantTables,
+  sql,
+} from '@rms/db/drizzle';
+import type { Transaction } from '@rms/db/drizzle';
 import {
   razorpayWebhookEventSchema,
   stripeWebhookEventSchema,
@@ -14,7 +26,6 @@ import { AuditService } from '../audit/audit.service.js';
 import { OutboxService } from '../events/outbox.service.js';
 import { OrderingService } from '../ordering/ordering.service.js';
 import { AppLogger } from '../platform/logger.service.js';
-import { money } from '../platform/money.js';
 import { badRequest, conflict, forbidden, notConfigured, notFound } from '../platform/problems.js';
 import { TenantService } from '../platform/tenant.service.js';
 import { createAdapters } from './payment-provider.js';
@@ -35,6 +46,9 @@ interface GuestActorInput {
   guestSessionId: string;
 }
 
+type PaymentRow = typeof paymentsTable.$inferSelect;
+type PaymentMethodRow = typeof branchPaymentMethods.$inferSelect;
+
 const PROVIDER_FOR_METHOD: Record<'card' | 'upi_qr' | 'wallet', 'stripe' | 'razorpay'> = {
   card: 'stripe',
   upi_qr: 'razorpay',
@@ -45,6 +59,11 @@ const PROVIDER_FOR_METHOD: Record<'card' | 'upi_qr' | 'wallet', 'stripe' | 'razo
  * Payments (ADR-007, CUS-04/05). Cardholder data never enters RMS; the ledger only
  * stores provider references, amounts, method and status. Webhooks are the settlement
  * source of truth.
+ *
+ * The ledger transaction is Drizzle (ADR-011) so `PaymentService` can call the
+ * ordering facades (order close + outbox) inside the same commit. Webhook inbox
+ * idempotency stays on the Prisma client: it has no tenant scope and is outside
+ * the ordering cluster.
  */
 @Injectable()
 export class PaymentsService {
@@ -71,7 +90,7 @@ export class PaymentsService {
     gateway_session_url: string | null;
     qr_payload: string | null;
   }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: actor.orgId, branchIds: [actor.branchId] },
       async (tx) => {
         const order = await this.ordering.getGuestOrderForPayment(
@@ -102,21 +121,23 @@ export class PaymentsService {
           currency: order.currency,
         });
 
-        const tip = dto.tip_amount ? new PrismaNs.Decimal(dto.tip_amount) : new PrismaNs.Decimal(0);
-        const payment = await tx.payment.create({
-          data: {
+        const tip = dto.tip_amount ? new Decimal(dto.tip_amount) : new Decimal(0);
+        const [payment] = await tx
+          .insert(paymentsTable)
+          .values({
             orderId: order.id,
             branchId: actor.branchId,
             provider: providerName,
             providerRef: session.providerRef,
             method: dto.method,
-            amount: remaining,
-            tipAmount: tip,
+            amount: money(remaining),
+            tipAmount: money(tip),
             status: 'pending',
-          },
-        });
+          })
+          .returning();
+        if (!payment) throw new Error('payment insert returned no row');
 
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: actor.orgId,
           branchId: actor.branchId,
           actorRole: 'guest',
@@ -141,7 +162,7 @@ export class PaymentsService {
     orderId: string,
     dto: CashClaimDto,
   ): Promise<{ payment_id: string; status: 'pending'; request_id: string | null }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: actor.orgId, branchIds: [actor.branchId] },
       async (tx) => {
         const order = await this.ordering.getGuestOrderForPayment(
@@ -158,17 +179,19 @@ export class PaymentsService {
         if (remaining.lte(0))
           throw conflict('already-paid', 'Order is already paid', 'Nothing is outstanding.');
 
-        const payment = await tx.payment.create({
-          data: {
+        const [payment] = await tx
+          .insert(paymentsTable)
+          .values({
             orderId: order.id,
             branchId: actor.branchId,
             provider: 'cash',
             providerRef: `cash-${randomUUID()}`,
             method: 'cash',
-            amount: remaining,
+            amount: money(remaining),
             status: 'pending',
-          },
-        });
+          })
+          .returning();
+        if (!payment) throw new Error('payment insert returned no row');
 
         let requestId: string | null = null;
         if (order.tableId) {
@@ -181,7 +204,7 @@ export class PaymentsService {
           requestId = request.id;
         }
 
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: actor.orgId,
           branchId: actor.branchId,
           actorRole: 'guest',
@@ -218,7 +241,7 @@ export class PaymentsService {
       qr_image: string;
     }>;
   }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: actor.orgId, branchIds: [actor.branchId] },
       async (tx) => {
         const order = await this.ordering.getGuestOrderForPayment(
@@ -231,13 +254,17 @@ export class PaymentsService {
           throw conflict('order-voided', 'Order is void', 'This order can no longer be paid.');
         }
 
-        const [methods, amount] = await Promise.all([
-          tx.branchPaymentMethod.findMany({
-            where: { branchId: actor.branchId, isActive: true },
-            orderBy: { sort: 'asc' },
-          }),
-          this.qrAvailable(tx, order.id, order.total),
-        ]);
+        const methods = await tx
+          .select()
+          .from(branchPaymentMethods)
+          .where(
+            and(
+              eq(branchPaymentMethods.branchId, actor.branchId),
+              eq(branchPaymentMethods.isActive, true),
+            ),
+          )
+          .orderBy(asc(branchPaymentMethods.sort));
+        const amount = await this.qrAvailable(tx, order.id, order.total);
 
         return {
           order_id: order.id,
@@ -263,7 +290,7 @@ export class PaymentsService {
     orderId: string,
     dto: QrClaimDto,
   ): Promise<{ payment_id: string; status: 'pending'; amount: string; tip_amount: string }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: actor.orgId, branchIds: [actor.branchId] },
       async (tx) => {
         const order = await this.ordering.getGuestOrderForPayment(
@@ -276,13 +303,21 @@ export class PaymentsService {
           throw conflict('order-closed', 'Order is closed', 'This order can no longer be paid.');
         }
 
-        const method = await tx.branchPaymentMethod.findFirst({
-          where: { id: dto.method_id, branchId: actor.branchId, isActive: true },
-        });
+        const [method] = await tx
+          .select()
+          .from(branchPaymentMethods)
+          .where(
+            and(
+              eq(branchPaymentMethods.id, dto.method_id),
+              eq(branchPaymentMethods.branchId, actor.branchId),
+              eq(branchPaymentMethods.isActive, true),
+            ),
+          )
+          .limit(1);
         if (!method) throw notFound('Payment method not found');
 
         const available = await this.qrAvailable(tx, order.id, order.total);
-        const amount = dto.amount ? new PrismaNs.Decimal(dto.amount) : available;
+        const amount = dto.amount ? new Decimal(dto.amount) : available;
         if (amount.lte(0)) {
           throw conflict('already-paid', 'Nothing outstanding', 'This bill is already covered.');
         }
@@ -294,23 +329,25 @@ export class PaymentsService {
           );
         }
 
-        const tip = dto.tip_amount ? new PrismaNs.Decimal(dto.tip_amount) : new PrismaNs.Decimal(0);
-        const payment = await tx.payment.create({
-          data: {
+        const tip = dto.tip_amount ? new Decimal(dto.tip_amount) : new Decimal(0);
+        const [payment] = await tx
+          .insert(paymentsTable)
+          .values({
             orderId: order.id,
             branchId: actor.branchId,
             provider: 'qr',
             providerRef: `qr-${randomUUID()}`,
             method: 'upi_qr',
-            amount,
-            tipAmount: tip,
+            amount: money(amount),
+            tipAmount: money(tip),
             status: 'pending',
             customerReference: dto.customer_reference ?? null,
             claimedAt: new Date(),
-          },
-        });
+          })
+          .returning();
+        if (!payment) throw new Error('payment insert returned no row');
 
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: actor.orgId,
           branchId: actor.branchId,
           actorRole: 'guest',
@@ -347,22 +384,38 @@ export class PaymentsService {
       claimed_at: Date;
     }>;
   }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: input.branchIds },
       async (tx) => {
-        const rows = await tx.payment.findMany({
-          where: { provider: 'qr', status: 'pending', claimedAt: { not: null } },
-          orderBy: { claimedAt: 'asc' },
-          include: {
-            order: { select: { id: true, orderNo: true, table: { select: { label: true } } } },
-          },
-        });
+        const rows = await tx
+          .select({
+            id: paymentsTable.id,
+            orderId: paymentsTable.orderId,
+            orderNo: orders.orderNo,
+            tableLabel: restaurantTables.label,
+            amount: paymentsTable.amount,
+            tipAmount: paymentsTable.tipAmount,
+            customerReference: paymentsTable.customerReference,
+            claimedAt: paymentsTable.claimedAt,
+            createdAt: paymentsTable.createdAt,
+          })
+          .from(paymentsTable)
+          .innerJoin(orders, eq(paymentsTable.orderId, orders.id))
+          .leftJoin(restaurantTables, eq(orders.tableId, restaurantTables.id))
+          .where(
+            and(
+              eq(paymentsTable.provider, 'qr'),
+              eq(paymentsTable.status, 'pending'),
+              sql`${paymentsTable.claimedAt} is not null`,
+            ),
+          )
+          .orderBy(asc(paymentsTable.claimedAt));
         return {
           payments: rows.map((row) => ({
             payment_id: row.id,
             order_id: row.orderId,
-            order_no: row.order.orderNo,
-            table_label: row.order.table?.label ?? null,
+            order_no: row.orderNo,
+            table_label: row.tableLabel,
             amount: money(row.amount),
             tip_amount: money(row.tipAmount),
             customer_reference: row.customerReference,
@@ -383,17 +436,28 @@ export class PaymentsService {
     amount?: string;
     note?: string;
   }): Promise<{ payment_id: string; status: 'captured' | 'failed'; order_closed: boolean }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: input.branchIds },
       async (tx) => {
-        const payment = await tx.payment.findFirst({
-          where: { id: input.paymentId, provider: 'qr', status: 'pending' },
-        });
+        const [payment] = await tx
+          .select()
+          .from(paymentsTable)
+          .where(
+            and(
+              eq(paymentsTable.id, input.paymentId),
+              eq(paymentsTable.provider, 'qr'),
+              eq(paymentsTable.status, 'pending'),
+            ),
+          )
+          .limit(1);
         if (!payment) throw notFound('Payment claim not found');
 
         if (input.decision === 'reject') {
-          await tx.payment.update({ where: { id: payment.id }, data: { status: 'failed' } });
-          await this.audit.record(tx, {
+          await tx
+            .update(paymentsTable)
+            .set({ status: 'failed' })
+            .where(eq(paymentsTable.id, payment.id));
+          await this.audit.recordDrizzle(tx, {
             orgId: input.orgId,
             branchId: payment.branchId,
             actorId: input.staffId,
@@ -407,7 +471,7 @@ export class PaymentsService {
           return { payment_id: payment.id, status: 'failed' as const, order_closed: false };
         }
 
-        const amount = input.amount ? new PrismaNs.Decimal(input.amount) : payment.amount;
+        const amount = input.amount ? new Decimal(input.amount) : new Decimal(payment.amount);
         await this.capture(tx, {
           orgId: input.orgId,
           payment,
@@ -436,11 +500,12 @@ export class PaymentsService {
       sort: number;
     }>;
   }> {
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const methods = await tx.branchPaymentMethod.findMany({
-        where: { branchId },
-        orderBy: { sort: 'asc' },
-      });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const methods = await tx
+        .select()
+        .from(branchPaymentMethods)
+        .where(eq(branchPaymentMethods.branchId, branchId))
+        .orderBy(asc(branchPaymentMethods.sort));
       return { methods: methods.map((method) => this.toMethodResponse(method)) };
     });
   }
@@ -462,26 +527,26 @@ export class PaymentsService {
       sort: number;
     }>;
   }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: [input.branchId] },
       async (tx) => {
-        await tx.branchPaymentMethod.deleteMany({ where: { branchId: input.branchId } });
+        await tx
+          .delete(branchPaymentMethods)
+          .where(eq(branchPaymentMethods.branchId, input.branchId));
         for (const [index, method] of input.methods.entries()) {
-          await tx.branchPaymentMethod.create({
-            data: {
-              branchId: input.branchId,
-              label: method.label,
-              accountName: method.account_name ?? null,
-              accountNumber: method.account_number ?? null,
-              note: method.note ?? null,
-              qrImage: method.qr_image,
-              isActive: method.is_active ?? true,
-              sort: method.sort ?? index,
-            },
+          await tx.insert(branchPaymentMethods).values({
+            branchId: input.branchId,
+            label: method.label,
+            accountName: method.account_name ?? null,
+            accountNumber: method.account_number ?? null,
+            note: method.note ?? null,
+            qrImage: method.qr_image,
+            isActive: method.is_active ?? true,
+            sort: method.sort ?? index,
           });
         }
 
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: input.orgId,
           branchId: input.branchId,
           actorId: input.staffId,
@@ -492,25 +557,17 @@ export class PaymentsService {
           after: { count: input.methods.length },
         });
 
-        const methods = await tx.branchPaymentMethod.findMany({
-          where: { branchId: input.branchId },
-          orderBy: { sort: 'asc' },
-        });
+        const methods = await tx
+          .select()
+          .from(branchPaymentMethods)
+          .where(eq(branchPaymentMethods.branchId, input.branchId))
+          .orderBy(asc(branchPaymentMethods.sort));
         return { methods: methods.map((method) => this.toMethodResponse(method)) };
       },
     );
   }
 
-  private toMethodResponse(method: {
-    id: string;
-    label: string;
-    accountName: string | null;
-    accountNumber: string | null;
-    note: string | null;
-    qrImage: string;
-    isActive: boolean;
-    sort: number;
-  }): {
+  private toMethodResponse(method: PaymentMethodRow): {
     id: string;
     label: string;
     account_name: string | null;
@@ -537,7 +594,7 @@ export class PaymentsService {
     orderId: string,
     dto: PaymentSplitDto,
   ): Promise<{ parts: Array<{ label: string; payment_id: string; amount: string }> }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: actor.orgId, branchIds: [actor.branchId] },
       async (tx) => {
         const order = await this.ordering.getGuestOrderForPayment(
@@ -552,8 +609,8 @@ export class PaymentsService {
 
         const remaining = await this.remaining(tx, order.id, order.total);
         const total = dto.parts.reduce(
-          (sum, part) => sum.add(new PrismaNs.Decimal(part.amount)),
-          new PrismaNs.Decimal(0),
+          (sum, part) => sum.add(new Decimal(part.amount)),
+          new Decimal(0),
         );
         if (total.gt(remaining)) {
           throw badRequest('Split parts exceed the outstanding amount', {
@@ -564,17 +621,19 @@ export class PaymentsService {
 
         const created: Array<{ label: string; payment_id: string; amount: string }> = [];
         for (const part of dto.parts) {
-          const payment = await tx.payment.create({
-            data: {
+          const [payment] = await tx
+            .insert(paymentsTable)
+            .values({
               orderId: order.id,
               branchId: actor.branchId,
               provider: 'cash',
               providerRef: `split-${randomUUID()}`,
               method: 'cash',
-              amount: new PrismaNs.Decimal(part.amount),
+              amount: money(part.amount),
               status: 'pending',
-            },
-          });
+            })
+            .returning();
+          if (!payment) throw new Error('payment insert returned no row');
           created.push({
             label: part.label,
             payment_id: payment.id,
@@ -582,7 +641,7 @@ export class PaymentsService {
           });
         }
 
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: actor.orgId,
           branchId: actor.branchId,
           actorRole: 'guest',
@@ -602,12 +661,20 @@ export class PaymentsService {
     orderId: string,
     dto: TipDto,
   ): Promise<{ payment_id: string; tip_amount: string }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: actor.orgId, branchIds: [actor.branchId] },
       async (tx) => {
-        const payment = await tx.payment.findFirst({
-          where: { id: dto.payment_id, orderId, branchId: actor.branchId },
-        });
+        const [payment] = await tx
+          .select()
+          .from(paymentsTable)
+          .where(
+            and(
+              eq(paymentsTable.id, dto.payment_id),
+              eq(paymentsTable.orderId, orderId),
+              eq(paymentsTable.branchId, actor.branchId),
+            ),
+          )
+          .limit(1);
         if (!payment) throw notFound('Payment not found');
         if (payment.status !== 'captured') {
           throw conflict(
@@ -617,12 +684,14 @@ export class PaymentsService {
           );
         }
 
-        const updated = await tx.payment.update({
-          where: { id: payment.id },
-          data: { tipAmount: new PrismaNs.Decimal(dto.amount) },
-        });
+        const [updated] = await tx
+          .update(paymentsTable)
+          .set({ tipAmount: money(dto.amount) })
+          .where(eq(paymentsTable.id, payment.id))
+          .returning();
+        if (!updated) throw notFound('Payment not found');
 
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: actor.orgId,
           branchId: actor.branchId,
           actorRole: 'guest',
@@ -638,15 +707,16 @@ export class PaymentsService {
   }
 
   async receipt(actor: GuestActorInput, orderId: string): Promise<Record<string, unknown>> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: actor.orgId, branchIds: [actor.branchId] },
       async (tx) => {
         const order = await this.ordering.getOrderReceiptHeader(tx, orderId, actor.guestSessionId);
         if (!order) throw notFound('Order not found');
-        const payments = await tx.payment.findMany({
-          where: { orderId: order.id },
-          orderBy: { createdAt: 'asc' },
-        });
+        const rows = await tx
+          .select()
+          .from(paymentsTable)
+          .where(eq(paymentsTable.orderId, order.id))
+          .orderBy(asc(paymentsTable.createdAt));
 
         return {
           order_id: order.id,
@@ -660,7 +730,7 @@ export class PaymentsService {
             discount: money(order.discountAmount),
             total: money(order.total),
           },
-          payments: payments.map((payment) => ({
+          payments: rows.map((payment) => ({
             payment_id: payment.id,
             provider: payment.provider,
             method: payment.method,
@@ -683,7 +753,7 @@ export class PaymentsService {
     orderId: string;
     amount: string;
   }): Promise<{ payment_id: string; order_closed: boolean }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: input.branchIds },
       async (tx) => {
         const order = await this.ordering.getOrderForSettlement(tx, input.orderId);
@@ -692,25 +762,39 @@ export class PaymentsService {
           throw conflict('order-closed', 'Order already closed', 'This order is settled.');
         }
 
-        const pending = await tx.payment.findFirst({
-          where: { orderId: order.id, provider: 'cash', status: 'pending' },
-          orderBy: { createdAt: 'asc' },
-        });
+        const [pending] = await tx
+          .select()
+          .from(paymentsTable)
+          .where(
+            and(
+              eq(paymentsTable.orderId, order.id),
+              eq(paymentsTable.provider, 'cash'),
+              eq(paymentsTable.status, 'pending'),
+            ),
+          )
+          .orderBy(asc(paymentsTable.createdAt))
+          .limit(1);
 
-        const amount = new PrismaNs.Decimal(input.amount);
-        const payment =
-          pending ??
-          (await tx.payment.create({
-            data: {
+        const amount = new Decimal(input.amount);
+        let payment: PaymentRow;
+        if (pending) {
+          payment = pending;
+        } else {
+          const [created] = await tx
+            .insert(paymentsTable)
+            .values({
               orderId: order.id,
               branchId: order.branchId,
               provider: 'cash',
               providerRef: `cash-${randomUUID()}`,
               method: 'cash',
-              amount,
+              amount: money(amount),
               status: 'pending',
-            },
-          }));
+            })
+            .returning();
+          if (!created) throw new Error('payment insert returned no row');
+          payment = created;
+        }
 
         await this.capture(tx, {
           orgId: input.orgId,
@@ -842,10 +926,17 @@ export class PaymentsService {
     const orgId = input.orgId;
     const branchId = input.branchId;
 
-    await this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const payment = await tx.payment.findFirst({
-        where: { provider: input.provider, providerRef: input.providerRef },
-      });
+    await this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const [payment] = await tx
+        .select()
+        .from(paymentsTable)
+        .where(
+          and(
+            eq(paymentsTable.provider, input.provider),
+            eq(paymentsTable.providerRef, input.providerRef),
+          ),
+        )
+        .limit(1);
       if (!payment) {
         this.logger.warn(
           { provider: input.provider, providerRef: input.providerRef },
@@ -857,8 +948,8 @@ export class PaymentsService {
 
       const providerAmount =
         input.providerAmount === null
-          ? payment.amount
-          : new PrismaNs.Decimal(input.providerAmount).div(100);
+          ? new Decimal(payment.amount)
+          : new Decimal(input.providerAmount).div(100);
 
       await this.capture(tx, {
         orgId,
@@ -873,22 +964,24 @@ export class PaymentsService {
   }
 
   private async capture(
-    tx: PrismaNs.TransactionClient,
+    tx: Transaction,
     input: {
       orgId: string;
-      payment: Payment;
-      amount: PrismaNs.Decimal;
+      payment: PaymentRow;
+      amount: Decimal;
       actorId: string | null;
       actorRole: string | null;
     },
   ): Promise<void> {
     const capturedAt = new Date();
-    const updated = await tx.payment.update({
-      where: { id: input.payment.id },
-      data: { status: 'captured', capturedAt, amount: input.amount },
-    });
+    const [updated] = await tx
+      .update(paymentsTable)
+      .set({ status: 'captured', capturedAt, amount: money(input.amount) })
+      .where(eq(paymentsTable.id, input.payment.id))
+      .returning();
+    if (!updated) throw notFound('Payment not found');
 
-    await this.outbox.append(tx, {
+    await this.outbox.appendDrizzle(tx, {
       aggregateType: 'payment',
       aggregateId: updated.id,
       eventType: 'payment.captured',
@@ -903,7 +996,7 @@ export class PaymentsService {
       },
     });
 
-    await this.audit.record(tx, {
+    await this.audit.recordDrizzle(tx, {
       orgId: input.orgId,
       branchId: updated.branchId,
       actorId: input.actorId,
@@ -920,68 +1013,54 @@ export class PaymentsService {
    * Payments owns the ledger; ordering owns the order. When captured funds cover the
    * bill, ordering closes the order and emits order.closed (ADR-001).
    */
-  private async closeIfSettled(
-    tx: PrismaNs.TransactionClient,
-    orderId: string,
-    orgId: string,
-  ): Promise<boolean> {
-    const [sum, payments] = await Promise.all([
-      tx.payment.aggregate({
-        where: { orderId, status: 'captured' },
-        _sum: { amount: true },
-      }),
-      tx.payment.findMany({
-        where: { orderId, status: 'captured' },
-        select: { id: true },
-      }),
-    ]);
+  private async closeIfSettled(tx: Transaction, orderId: string, orgId: string): Promise<boolean> {
+    const [sum] = await tx
+      .select({ total: sql<string>`coalesce(sum(${paymentsTable.amount}), '0')` })
+      .from(paymentsTable)
+      .where(and(eq(paymentsTable.orderId, orderId), eq(paymentsTable.status, 'captured')));
+    const rows = await tx
+      .select({ id: paymentsTable.id })
+      .from(paymentsTable)
+      .where(and(eq(paymentsTable.orderId, orderId), eq(paymentsTable.status, 'captured')));
 
     return this.ordering.closeOrderInTx(tx, {
       orgId,
       orderId,
-      capturedTotal: sum._sum.amount ?? new PrismaNs.Decimal(0),
-      paymentIds: payments.map((payment) => payment.id),
+      capturedTotal: new Decimal(sum?.total ?? '0'),
+      paymentIds: rows.map((payment) => payment.id),
     });
   }
 
-  private async remaining(
-    tx: PrismaNs.TransactionClient,
-    orderId: string,
-    total: PrismaNs.Decimal,
-  ): Promise<PrismaNs.Decimal> {
-    const captured = await tx.payment.aggregate({
-      where: { orderId, status: 'captured' },
-      _sum: { amount: true },
-    });
-    return new PrismaNs.Decimal(total).sub(captured._sum.amount ?? 0);
+  private async remaining(tx: Transaction, orderId: string, total: Decimal): Promise<Decimal> {
+    const [row] = await tx
+      .select({ total: sql<string>`coalesce(sum(${paymentsTable.amount}), '0')` })
+      .from(paymentsTable)
+      .where(and(eq(paymentsTable.orderId, orderId), eq(paymentsTable.status, 'captured')));
+    return new Decimal(total).sub(row?.total ?? '0');
   }
 
   /**
    * QR availability nets out captured money and recent pending claims, so two guests
    * on the same table cannot both "pay the full bill" in the 15-minute claim window.
    */
-  private async qrAvailable(
-    tx: PrismaNs.TransactionClient,
-    orderId: string,
-    total: PrismaNs.Decimal,
-  ): Promise<PrismaNs.Decimal> {
+  private async qrAvailable(tx: Transaction, orderId: string, total: Decimal): Promise<Decimal> {
     const since = new Date(Date.now() - 15 * 60_000);
-    const [captured, pending] = await Promise.all([
-      tx.payment.aggregate({
-        where: { orderId, status: 'captured' },
-        _sum: { amount: true },
-      }),
-      tx.payment.aggregate({
-        where: {
-          orderId,
-          provider: 'qr',
-          status: 'pending',
-          createdAt: { gte: since },
-        },
-        _sum: { amount: true },
-      }),
-    ]);
-    return new PrismaNs.Decimal(total).sub(captured._sum.amount ?? 0).sub(pending._sum.amount ?? 0);
+    const [captured] = await tx
+      .select({ total: sql<string>`coalesce(sum(${paymentsTable.amount}), '0')` })
+      .from(paymentsTable)
+      .where(and(eq(paymentsTable.orderId, orderId), eq(paymentsTable.status, 'captured')));
+    const [pending] = await tx
+      .select({ total: sql<string>`coalesce(sum(${paymentsTable.amount}), '0')` })
+      .from(paymentsTable)
+      .where(
+        and(
+          eq(paymentsTable.orderId, orderId),
+          eq(paymentsTable.provider, 'qr'),
+          eq(paymentsTable.status, 'pending'),
+          gte(paymentsTable.createdAt, since),
+        ),
+      );
+    return new Decimal(total).sub(captured?.total ?? '0').sub(pending?.total ?? '0');
   }
 
   /** Exposed for shift reconciliation and tests. */

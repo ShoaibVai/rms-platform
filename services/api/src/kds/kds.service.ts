@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
 import type {
   KdsTicket,
   KdsTicketsResponse,
@@ -15,6 +14,7 @@ import { OrderingService } from '../ordering/ordering.service.js';
 /**
  * KDS bounded context (OPS-02/03, SCR-08/09). Reads tickets and mutates line state
  * through ordering's facade — it never touches `orders`/`order_items` directly.
+ * The facade receives the Drizzle tenant transaction (ADR-011).
  */
 @Injectable()
 export class KdsService {
@@ -29,7 +29,7 @@ export class KdsService {
     branchIds: string[];
     station?: string | undefined;
   }): Promise<KdsTicketsResponse> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: input.branchIds },
       async (tx) => {
         const orders = await this.ordering.listKdsOrders(tx, input.branchIds, input.station);
@@ -64,13 +64,15 @@ export class KdsService {
     roleKey: string | null;
     lineId: string;
   }): Promise<{ line_id: string; order_id: string; status: 'ready'; order_ready: boolean }> {
-    return this.tenant.transactionFor({ orgId: input.orgId, branchIds: input.branchIds }, (tx) =>
-      this.ordering.bumpLineByLineIdInTx(tx, {
-        orgId: input.orgId,
-        lineId: input.lineId,
-        staffId: input.staffId,
-        roleKey: input.roleKey,
-      }),
+    return this.tenant.drizzleTransactionFor(
+      { orgId: input.orgId, branchIds: input.branchIds },
+      (tx) =>
+        this.ordering.bumpLineByLineIdInTx(tx, {
+          orgId: input.orgId,
+          lineId: input.lineId,
+          staffId: input.staffId,
+          roleKey: input.roleKey,
+        }),
     );
   }
 
@@ -83,14 +85,16 @@ export class KdsService {
     orderId: string;
     lineIds: string[];
   }): Promise<{ order_id: string; lines: Array<{ line_id: string; station: PrepStation }> }> {
-    return this.tenant.transactionFor({ orgId: input.orgId, branchIds: input.branchIds }, (tx) =>
-      this.ordering.recallLinesInTx(tx, {
-        orgId: input.orgId,
-        orderId: input.orderId,
-        lineIds: input.lineIds,
-        staffId: input.staffId,
-        roleKey: input.roleKey,
-      }),
+    return this.tenant.drizzleTransactionFor(
+      { orgId: input.orgId, branchIds: input.branchIds },
+      (tx) =>
+        this.ordering.recallLinesInTx(tx, {
+          orgId: input.orgId,
+          orderId: input.orderId,
+          lineIds: input.lineIds,
+          staffId: input.staffId,
+          roleKey: input.roleKey,
+        }),
     );
   }
 
@@ -105,14 +109,14 @@ export class KdsService {
     roleKey: string | null;
     orderId: string;
   }): Promise<{ order_id: string; status: 'queued'; print_log_id: string }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: input.branchIds },
       async (tx) => {
         const order = await this.ordering.getOrderForSettlement(tx, input.orderId);
         if (!order) throw notFound('Order not found');
 
         const printLogId = randomUUID();
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: input.orgId,
           branchId: order.branchId,
           actorId: input.staffId,
@@ -120,7 +124,7 @@ export class KdsService {
           action: 'kds.reprint_requested',
           entity: 'orders',
           entityId: order.id,
-          after: { print_log_id: printLogId } as Prisma.InputJsonValue,
+          after: { print_log_id: printLogId },
         });
 
         return { order_id: order.id, status: 'queued', print_log_id: printLogId };

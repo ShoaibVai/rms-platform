@@ -1,7 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
-import type { Order, OrderItem, OrderItemModifier, Prisma } from '@prisma/client';
-import { Prisma as PrismaNs } from '@prisma/client';
+import {
+  and,
+  asc,
+  Decimal,
+  desc,
+  eq,
+  humanHelpRequests,
+  inArray,
+  managerApprovals,
+  menuItems,
+  money,
+  orderEvents,
+  orderItemModifiers,
+  orderItems,
+  orders,
+  outboxEvents,
+  restaurantTables,
+  sql,
+} from '@rms/db/drizzle';
+import type { Transaction } from '@rms/db/drizzle';
 import type {
   OrderChannel,
   OrderDetail,
@@ -9,9 +27,8 @@ import type {
   OrderTimelineEntry,
   PrepStation,
 } from '@rms/shared-types';
-import { money } from '../platform/money.js';
 import { conflict, forbidden, notFound } from '../platform/problems.js';
-import { businessDate, businessDateAsDate } from '../platform/time.js';
+import { businessDate } from '../platform/time.js';
 import { TenantService } from '../platform/tenant.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import { FloorService } from '../floor/floor.service.js';
@@ -23,53 +40,45 @@ import type { CreateOrderDto, OrderLineDto } from './dto/order.dto.js';
 
 const ACTIVE_STATUSES = ['placed', 'fired', 'partially_ready', 'ready', 'served', 'unpaid'];
 
-type OrderRow = Order & {
-  items: Array<OrderItem & { modifiers: OrderItemModifier[]; menuItem?: { prepMinutes: number } }>;
-  table: { id: string; label: string } | null;
-  events?: Array<{
-    eventType: string;
-    actorType: string;
-    occurredAt: Date;
-    payload: Prisma.JsonValue;
-  }>;
+type OrderBaseRow = typeof orders.$inferSelect;
+type OrderItemRow = typeof orderItems.$inferSelect;
+type OrderItemModifierRow = typeof orderItemModifiers.$inferSelect;
+type OrderEventRow = typeof orderEvents.$inferSelect;
+
+type LoadedItem = OrderItemRow & {
+  modifiers: OrderItemModifierRow[];
+  menuItem: { prepMinutes: number } | null;
 };
 
-const orderInclude = {
-  items: {
-    orderBy: { lineNo: 'asc' as const },
-    include: { modifiers: true, menuItem: { select: { prepMinutes: true } } },
-  },
-  table: { select: { id: true, label: true } },
-} satisfies Prisma.OrderInclude;
-
-const orderDetailInclude = {
-  ...orderInclude,
-  events: { orderBy: { id: 'asc' as const }, take: 100 },
-} satisfies Prisma.OrderInclude;
+type OrderRow = OrderBaseRow & {
+  items: LoadedItem[];
+  table: { id: string; label: string } | null;
+  events?: Array<Pick<OrderEventRow, 'eventType' | 'actorType' | 'occurredAt' | 'payload'>>;
+};
 
 interface Totals {
-  subtotal: PrismaNs.Decimal;
-  tax: PrismaNs.Decimal;
-  service: PrismaNs.Decimal;
-  discount: PrismaNs.Decimal;
-  total: PrismaNs.Decimal;
+  subtotal: Decimal;
+  tax: Decimal;
+  service: Decimal;
+  discount: Decimal;
+  total: Decimal;
 }
 
-export function roundMoney(value: PrismaNs.Decimal): PrismaNs.Decimal {
-  return value.toDecimalPlaces(2, PrismaNs.Decimal.ROUND_HALF_UP);
+export function roundMoney(value: Decimal): Decimal {
+  return value.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 }
 
 function computeTotalsFromResolved(
   lines: ResolvedOrderLine[],
-  taxRate: PrismaNs.Decimal,
-  serviceRate: PrismaNs.Decimal,
+  taxRate: Decimal,
+  serviceRate: Decimal,
 ): Totals {
   const subtotal = roundMoney(
-    lines.reduce((total, line) => total.add(line.unitPrice.mul(line.qty)), new PrismaNs.Decimal(0)),
+    lines.reduce((total, line) => total.add(line.unitPrice.mul(line.qty)), new Decimal(0)),
   );
   const tax = roundMoney(subtotal.mul(taxRate).div(100));
   const service = roundMoney(subtotal.mul(serviceRate).div(100));
-  const discount = new PrismaNs.Decimal(0);
+  const discount = new Decimal(0);
   return {
     subtotal,
     tax,
@@ -80,14 +89,14 @@ function computeTotalsFromResolved(
 }
 
 export function computeTotalsFromRows(
-  items: Array<{ unitPriceSnapshot: PrismaNs.Decimal; qty: number }>,
-  taxRate: PrismaNs.Decimal,
-  serviceRate: PrismaNs.Decimal,
+  items: Array<{ unitPriceSnapshot: string | Decimal; qty: number }>,
+  taxRate: Decimal,
+  serviceRate: Decimal,
 ): Totals {
   const subtotal = roundMoney(
     items.reduce(
-      (total, item) => total.add(new PrismaNs.Decimal(item.unitPriceSnapshot).mul(item.qty)),
-      new PrismaNs.Decimal(0),
+      (total, item) => total.add(new Decimal(item.unitPriceSnapshot).mul(item.qty)),
+      new Decimal(0),
     ),
   );
   const tax = roundMoney(subtotal.mul(taxRate).div(100));
@@ -96,13 +105,13 @@ export function computeTotalsFromRows(
     subtotal,
     tax,
     service,
-    discount: new PrismaNs.Decimal(0),
+    discount: new Decimal(0),
     total: roundMoney(subtotal.add(tax).add(service)),
   };
 }
 
-function estimatePrep(row: OrderRow): number | null {
-  const minutes = row.items.map((item) => item.menuItem?.prepMinutes ?? 0);
+function estimatePrep(row: OrderBaseRow & { items?: OrderRow['items'] }): number | null {
+  const minutes = (row.items ?? []).map((item) => item.menuItem?.prepMinutes ?? 0);
   return minutes.length === 0 ? null : Math.max(...minutes);
 }
 
@@ -111,7 +120,7 @@ function estimatePrep(row: OrderRow): number | null {
  *
  * The order, its line snapshots, the floor delta and the outbox event commit in one
  * transaction. Money is Decimal internally and string on the wire; line snapshots are
- * immutable once written.
+ * immutable once written. Every transaction is the Drizzle tenant surface (ADR-011).
  */
 @Injectable()
 export class OrderingService {
@@ -137,7 +146,7 @@ export class OrderingService {
     /** `voice` is used by /i/cart/checkout (ADR-005); guest QR uses `qr`. */
     channel?: 'qr' | 'voice';
   }): Promise<{ order: OrderSummary; order_events_cursor: number }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: [input.branchId] },
       async (tx) => {
         const branch = await this.tenancy.orderContext(tx, input.orgId, input.branchId);
@@ -171,7 +180,7 @@ export class OrderingService {
           });
         }
 
-        const cursor = await this.outbox.append(tx, {
+        const cursor = await this.outbox.appendDrizzle(tx, {
           aggregateType: 'order',
           aggregateId: order.row.id,
           eventType: 'order.placed',
@@ -179,7 +188,7 @@ export class OrderingService {
           payload: this.placedPayload(order.row),
         });
 
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: input.orgId,
           branchId: input.branchId,
           actorId: null,
@@ -201,21 +210,24 @@ export class OrderingService {
     orgId: string,
     branchId: string,
   ): Promise<OrderDetail> {
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const row = await tx.order.findFirst({
-        where: { id: orderId, guestSessionId },
-        include: orderDetailInclude,
-      });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const [row] = await tx
+        .select()
+        .from(orders)
+        .where(and(eq(orders.id, orderId), eq(orders.guestSessionId, guestSessionId)))
+        .limit(1);
       if (!row) throw notFound('Order not found');
+      const loaded = await this.hydrateOrder(tx, row, { events: true });
 
-      const latest = await tx.outboxEvent.findFirst({
-        where: { aggregateType: 'order', aggregateId: orderId },
-        orderBy: { id: 'desc' },
-        select: { id: true },
-      });
+      const [latest] = await tx
+        .select({ id: outboxEvents.id })
+        .from(outboxEvents)
+        .where(and(eq(outboxEvents.aggregateType, 'order'), eq(outboxEvents.aggregateId, orderId)))
+        .orderBy(desc(outboxEvents.id))
+        .limit(1);
 
       return {
-        ...this.toDetail(row as OrderRow),
+        ...this.toDetail(loaded),
         order_events_cursor: latest ? Number(latest.id) : 0,
       };
     });
@@ -228,14 +240,16 @@ export class OrderingService {
     orderId: string;
     dto: CreateOrderDto;
   }): Promise<{ order: OrderSummary; order_events_cursor: number }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: [input.branchId] },
       async (tx) => {
-        const order = await tx.order.findFirst({
-          where: { id: input.orderId, guestSessionId: input.guestSessionId },
-          include: orderInclude,
-        });
-        if (!order) throw notFound('Order not found');
+        const [orderRow] = await tx
+          .select()
+          .from(orders)
+          .where(and(eq(orders.id, input.orderId), eq(orders.guestSessionId, input.guestSessionId)))
+          .limit(1);
+        if (!orderRow) throw notFound('Order not found');
+        const order = await this.hydrateOrder(tx, orderRow);
         if (!ACTIVE_STATUSES.includes(order.status)) {
           throw conflict(
             'order-closed',
@@ -254,54 +268,63 @@ export class OrderingService {
 
         const firstLineNo = order.items.reduce((max, item) => Math.max(max, item.lineNo), 0) + 1;
         const fired = order.firedAt !== null;
+        const allergyCallout = this.allergyCallout(input.dto.allergy_flags);
 
-        const created = await Promise.all(
-          lines.map((line, index) =>
-            tx.orderItem.create({
-              data: {
-                orderId: order.id,
-                menuItemId: line.menuItemId,
-                lineNo: firstLineNo + index,
-                nameSnapshot: line.nameSnapshot,
-                unitPriceSnapshot: line.unitPrice,
-                qty: line.qty,
-                status: fired ? 'fired' : 'pending',
-                station: line.station,
-                notes: line.notes,
-                allergyCallout: this.allergyCallout(input.dto.allergy_flags),
-                modifiers: {
-                  create: line.modifiers.map((modifier) => ({
-                    modifierId: modifier.id,
-                    nameSnapshot: modifier.name,
-                    priceDeltaSnapshot: modifier.priceDelta,
-                  })),
-                },
-              },
-            }),
-          ),
-        );
+        // One pg client: insert sequentially, never Promise.all (ADR-011).
+        const created: OrderItemRow[] = [];
+        for (const [index, line] of lines.entries()) {
+          const [item] = await tx
+            .insert(orderItems)
+            .values({
+              orderId: order.id,
+              menuItemId: line.menuItemId,
+              lineNo: firstLineNo + index,
+              nameSnapshot: line.nameSnapshot,
+              unitPriceSnapshot: money(line.unitPrice),
+              qty: line.qty,
+              status: fired ? 'fired' : 'pending',
+              station: line.station,
+              notes: line.notes,
+              allergyCallout,
+            })
+            .returning();
+          if (!item) throw new Error('order item insert returned no row');
+
+          if (line.modifiers.length > 0) {
+            await tx.insert(orderItemModifiers).values(
+              line.modifiers.map((modifier) => ({
+                orderItemId: item.id,
+                modifierId: modifier.id,
+                nameSnapshot: modifier.name,
+                priceDeltaSnapshot: money(modifier.priceDelta),
+              })),
+            );
+          }
+          created.push(item);
+        }
 
         const totals = computeTotalsFromRows(
           [...order.items, ...created],
           branch.taxRate,
           branch.serviceChargeRate,
         );
-        const updated = await tx.order.update({
-          where: { id: order.id },
-          data: {
-            subtotal: totals.subtotal,
-            taxAmount: totals.tax,
-            serviceCharge: totals.service,
-            total: totals.total,
+        const [updated] = await tx
+          .update(orders)
+          .set({
+            subtotal: money(totals.subtotal),
+            taxAmount: money(totals.tax),
+            serviceCharge: money(totals.service),
+            total: money(totals.total),
             ...(fired ? { status: 'fired' as const } : {}),
-          },
-          include: orderInclude,
-        });
+          })
+          .where(eq(orders.id, order.id))
+          .returning();
+        if (!updated) throw notFound('Order not found');
 
         let cursor = BigInt(0);
         if (fired) {
           for (const line of created) {
-            cursor = await this.outbox.append(tx, {
+            cursor = await this.outbox.appendDrizzle(tx, {
               aggregateType: 'order',
               aggregateId: order.id,
               eventType: 'order.item_added',
@@ -321,7 +344,7 @@ export class OrderingService {
           }
         }
 
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: input.orgId,
           branchId: input.branchId,
           actorRole: 'guest',
@@ -331,7 +354,9 @@ export class OrderingService {
           after: { line_ids: created.map((line) => line.id) },
         });
 
-        return { order: this.toSummary(updated), order_events_cursor: eventCursor(cursor) };
+        const loaded = await this.loadOrder(tx, order.id);
+        if (!loaded) throw notFound('Order not found');
+        return { order: this.toSummary(loaded), order_events_cursor: eventCursor(cursor) };
       },
     );
   }
@@ -343,14 +368,16 @@ export class OrderingService {
     orderId: string;
     lineId: string;
   }): Promise<OrderSummary> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: [input.branchId] },
       async (tx) => {
-        const order = await tx.order.findFirst({
-          where: { id: input.orderId, guestSessionId: input.guestSessionId },
-          include: orderInclude,
-        });
-        if (!order) throw notFound('Order not found');
+        const [orderRow] = await tx
+          .select()
+          .from(orders)
+          .where(and(eq(orders.id, input.orderId), eq(orders.guestSessionId, input.guestSessionId)))
+          .limit(1);
+        if (!orderRow) throw notFound('Order not found');
+        const order = await this.hydrateOrder(tx, orderRow);
         const line = order.items.find((item) => item.id === input.lineId);
         if (!line) throw notFound('Order line not found');
         if (line.status !== 'pending') {
@@ -361,23 +388,26 @@ export class OrderingService {
           );
         }
 
-        await tx.orderItem.delete({ where: { id: line.id } });
+        await tx.delete(orderItems).where(eq(orderItems.id, line.id));
         const remaining = order.items.filter((item) => item.id !== line.id);
 
         const branch = await this.tenancy.orderContext(tx, input.orgId, input.branchId);
         const totals = computeTotalsFromRows(remaining, branch.taxRate, branch.serviceChargeRate);
-        const updated = await tx.order.update({
-          where: { id: order.id },
-          data: {
-            subtotal: totals.subtotal,
-            taxAmount: totals.tax,
-            serviceCharge: totals.service,
-            total: totals.total,
-          },
-          include: orderInclude,
-        });
+        const [updated] = await tx
+          .update(orders)
+          .set({
+            subtotal: money(totals.subtotal),
+            taxAmount: money(totals.tax),
+            serviceCharge: money(totals.service),
+            total: money(totals.total),
+          })
+          .where(eq(orders.id, order.id))
+          .returning();
+        if (!updated) throw notFound('Order not found');
 
-        return this.toSummary(updated);
+        const loaded = await this.loadOrder(tx, order.id);
+        if (!loaded) throw notFound('Order not found');
+        return this.toSummary(loaded);
       },
     );
   }
@@ -389,14 +419,20 @@ export class OrderingService {
     guestSessionId: string;
     reason: string | null;
   }): Promise<{ request_id: string; status: string; requested_at: string }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: [input.branchId] },
       async (tx) => {
-        const order = await tx.order.findFirst({
-          where: { guestSessionId: input.guestSessionId, status: { in: ACTIVE_STATUSES } },
-          select: { id: true },
-          orderBy: { createdAt: 'desc' },
-        });
+        const [order] = await tx
+          .select({ id: orders.id })
+          .from(orders)
+          .where(
+            and(
+              eq(orders.guestSessionId, input.guestSessionId),
+              inArray(orders.status, ACTIVE_STATUSES),
+            ),
+          )
+          .orderBy(desc(orders.createdAt))
+          .limit(1);
 
         const request = await this.createHumanHelpInTx(tx, {
           branchId: input.branchId,
@@ -416,23 +452,24 @@ export class OrderingService {
 
   /** Shared by guest, voice (/i) and cash-collection flows inside their transaction. */
   async createHumanHelpInTx(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     input: { branchId: string; tableId: string; orderId: string | null; reason: string | null },
   ): Promise<{ id: string; requestedAt: Date; tableLabel: string }> {
     const table = await this.floor.tableLabel(tx, input.branchId, input.tableId);
     if (!table) throw notFound('Table not found');
 
-    const request = await tx.humanHelpRequest.create({
-      data: {
+    const [request] = await tx
+      .insert(humanHelpRequests)
+      .values({
         branchId: input.branchId,
         tableId: table.id,
         orderId: input.orderId,
         reason: input.reason,
-      },
-      select: { id: true, requestedAt: true },
-    });
+      })
+      .returning({ id: humanHelpRequests.id, requestedAt: humanHelpRequests.requestedAt });
+    if (!request) throw new Error('human help insert returned no row');
 
-    await this.outbox.append(tx, {
+    await this.outbox.appendDrizzle(tx, {
       aggregateType: 'human_help',
       aggregateId: request.id,
       eventType: 'human_help.requested',
@@ -460,13 +497,18 @@ export class OrderingService {
     roleKeys: string[];
     dto: { table_id: string; channel: 'waiter'; items: OrderLineDto[]; allergy_flags?: string[] };
   }): Promise<{ order: OrderSummary; order_events_cursor: number }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: input.branchIds },
       async (tx) => {
-        const table = await tx.restaurantTable.findFirst({
-          where: { id: input.dto.table_id },
-          select: { id: true, label: true, branchId: true },
-        });
+        const [table] = await tx
+          .select({
+            id: restaurantTables.id,
+            label: restaurantTables.label,
+            branchId: restaurantTables.branchId,
+          })
+          .from(restaurantTables)
+          .where(eq(restaurantTables.id, input.dto.table_id))
+          .limit(1);
         if (!table) throw notFound('Table not found');
 
         const branch = await this.tenancy.orderContext(tx, input.orgId, table.branchId);
@@ -497,7 +539,7 @@ export class OrderingService {
           orderId: order.row.id,
         });
 
-        const cursor = await this.outbox.append(tx, {
+        const cursor = await this.outbox.appendDrizzle(tx, {
           aggregateType: 'order',
           aggregateId: order.row.id,
           eventType: 'order.placed',
@@ -505,7 +547,7 @@ export class OrderingService {
           payload: this.placedPayload(order.row),
         });
 
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: input.orgId,
           branchId: table.branchId,
           actorId: input.staffId,
@@ -532,13 +574,10 @@ export class OrderingService {
     fired_at: string;
     lines: Array<{ line_id: string; station: PrepStation }>;
   }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: input.branchIds },
       async (tx) => {
-        const order = await tx.order.findFirst({
-          where: { id: input.orderId },
-          include: { items: { orderBy: { lineNo: 'asc' } } },
-        });
+        const order = await this.loadOrder(tx, input.orderId);
         if (!order) throw notFound('Order not found');
 
         if (order.firedAt) {
@@ -558,16 +597,13 @@ export class OrderingService {
         }
 
         const firedAt = new Date();
-        await tx.orderItem.updateMany({
-          where: { orderId: order.id, status: 'pending' },
-          data: { status: 'fired' },
-        });
-        await tx.order.update({
-          where: { id: order.id },
-          data: { status: 'fired', firedAt },
-        });
+        await tx
+          .update(orderItems)
+          .set({ status: 'fired' })
+          .where(and(eq(orderItems.orderId, order.id), eq(orderItems.status, 'pending')));
+        await tx.update(orders).set({ status: 'fired', firedAt }).where(eq(orders.id, order.id));
 
-        await this.outbox.append(tx, {
+        await this.outbox.appendDrizzle(tx, {
           aggregateType: 'order',
           aggregateId: order.id,
           eventType: 'order.fired',
@@ -582,14 +618,12 @@ export class OrderingService {
           },
         });
 
-        await tx.orderEvent.create({
-          data: {
-            orderId: order.id,
-            eventType: 'fired',
-            actorType: 'staff',
-            actorId: input.staffId,
-            payload: { line_ids: pending.map((item) => item.id) },
-          },
+        await tx.insert(orderEvents).values({
+          orderId: order.id,
+          eventType: 'fired',
+          actorType: 'staff',
+          actorId: input.staffId,
+          payload: { line_ids: pending.map((item) => item.id) },
         });
 
         return {
@@ -623,13 +657,10 @@ export class OrderingService {
     status: 'voided' | 'pending_approval';
     approval_id: string | null;
   }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: input.branchIds },
       async (tx) => {
-        const order = await tx.order.findFirst({
-          where: { id: input.orderId },
-          include: { items: true },
-        });
+        const order = await this.loadOrder(tx, input.orderId);
         if (!order) throw notFound('Order not found');
         const line = order.items.find((item) => item.id === input.lineId);
         if (!line) throw notFound('Order line not found');
@@ -642,16 +673,17 @@ export class OrderingService {
           input.permissions.has('orders.void.own') && line.status === 'pending';
 
         if (!canVoidAny && !canVoidOwnPending) {
-          const approval = await tx.managerApproval.create({
-            data: {
+          const [approval] = await tx
+            .insert(managerApprovals)
+            .values({
               branchId: order.branchId,
               orderId: order.id,
               requestedBy: input.staffId,
               action: input.action === 'comp' ? 'comp_item' : 'void_item',
               payload: { line_id: line.id, reason: input.reason },
-            },
-            select: { id: true },
-          });
+            })
+            .returning({ id: managerApprovals.id });
+          if (!approval) throw new Error('manager approval insert returned no row');
           return {
             line_id: line.id,
             status: 'pending_approval' as const,
@@ -678,14 +710,20 @@ export class OrderingService {
     orgId: string;
     branchIds: string[];
   }): Promise<Array<Record<string, unknown>>> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: input.branchIds },
       async (tx) => {
-        const rows = await tx.managerApproval.findMany({
-          where: { status: 'pending', branchId: { in: input.branchIds } },
-          orderBy: { createdAt: 'asc' },
-          take: 100,
-        });
+        const rows = await tx
+          .select()
+          .from(managerApprovals)
+          .where(
+            and(
+              eq(managerApprovals.status, 'pending'),
+              inArray(managerApprovals.branchId, input.branchIds),
+            ),
+          )
+          .orderBy(asc(managerApprovals.createdAt))
+          .limit(100);
         return rows.map((row) => ({
           id: row.id,
           branch_id: row.branchId,
@@ -711,12 +749,19 @@ export class OrderingService {
     decision: 'approve' | 'reject';
     note?: string;
   }): Promise<Record<string, unknown>> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: input.branchIds },
       async (tx) => {
-        const approval = await tx.managerApproval.findFirst({
-          where: { id: input.approvalId, branchId: { in: input.branchIds } },
-        });
+        const [approval] = await tx
+          .select()
+          .from(managerApprovals)
+          .where(
+            and(
+              eq(managerApprovals.id, input.approvalId),
+              inArray(managerApprovals.branchId, input.branchIds),
+            ),
+          )
+          .limit(1);
         if (!approval) throw notFound('Approval not found');
         if (approval.status !== 'pending') {
           throw conflict(
@@ -729,10 +774,7 @@ export class OrderingService {
         if (input.decision === 'approve') {
           const payload = approval.payload as { line_id?: unknown; reason?: unknown };
           if (approval.action === 'void_item' || approval.action === 'comp_item') {
-            const order = await tx.order.findFirst({
-              where: { id: approval.orderId },
-              include: { items: true },
-            });
+            const order = await this.loadOrder(tx, approval.orderId);
             if (!order) throw notFound('Order not found');
             const lineId = typeof payload.line_id === 'string' ? payload.line_id : null;
             if (!lineId)
@@ -750,16 +792,18 @@ export class OrderingService {
           }
         }
 
-        const decided = await tx.managerApproval.update({
-          where: { id: approval.id },
-          data: {
+        const [decided] = await tx
+          .update(managerApprovals)
+          .set({
             status: input.decision === 'approve' ? 'approved' : 'rejected',
             approvedBy: input.staffId,
             decidedAt: new Date(),
-          },
-        });
+          })
+          .where(eq(managerApprovals.id, approval.id))
+          .returning();
+        if (!decided) throw notFound('Approval not found');
 
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: input.orgId,
           branchId: approval.branchId,
           actorId: input.staffId,
@@ -784,9 +828,8 @@ export class OrderingService {
   // KDS facade (called by the kds module inside its transaction)
   // -------------------------------------------------------------------------
 
-  async loadOrderForKds(tx: Prisma.TransactionClient, orderId: string): Promise<OrderRow | null> {
-    const row = await tx.order.findFirst({ where: { id: orderId }, include: orderInclude });
-    return (row as OrderRow | null) ?? null;
+  async loadOrderForKds(tx: Transaction, orderId: string): Promise<OrderRow | null> {
+    return this.loadOrder(tx, orderId);
   }
 
   /**
@@ -794,7 +837,7 @@ export class OrderingService {
    * `orders`/`order_items` itself.
    */
   async listKdsOrders(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     branchIds: string[],
     station?: string,
   ): Promise<
@@ -816,50 +859,81 @@ export class OrderingService {
       }>;
     }>
   > {
-    const orders = await tx.order.findMany({
-      where: {
-        branchId: { in: branchIds },
-        status: { in: ['placed', 'fired', 'partially_ready', 'ready'] },
-        items: { some: { status: { in: ['pending', 'fired', 'preparing', 'ready'] } } },
-      },
-      include: {
-        table: { select: { label: true } },
-        items: {
-          where: {
-            status: { in: ['pending', 'fired', 'preparing', 'ready'] },
-            ...(station ? { station } : {}),
-          },
-          orderBy: { lineNo: 'asc' },
-        },
-      },
-      orderBy: [{ firedAt: 'asc' }, { placedAt: 'asc' }],
-      take: 100,
-    });
+    const itemStatuses = ['pending', 'fired', 'preparing', 'ready'];
+    const ordersWithLiveItems = tx
+      .select({ id: orderItems.orderId })
+      .from(orderItems)
+      .where(inArray(orderItems.status, itemStatuses));
 
-    return orders
-      .filter((order) => order.items.length > 0)
+    const activeOrders = await tx
+      .select()
+      .from(orders)
+      .where(
+        and(
+          inArray(orders.branchId, branchIds),
+          inArray(orders.status, ['placed', 'fired', 'partially_ready', 'ready']),
+          // Drizzle has no relation filter; an EXISTS-equivalent subquery keeps the
+          // 100-ticket limit on orders that actually have live lines (ADR-011).
+          inArray(orders.id, ordersWithLiveItems),
+        ),
+      )
+      .orderBy(asc(orders.firedAt), asc(orders.placedAt))
+      .limit(100);
+    if (activeOrders.length === 0) return [];
+
+    const orderIds = activeOrders.map((order) => order.id);
+    const lineRows = await tx
+      .select()
+      .from(orderItems)
+      .where(
+        and(
+          inArray(orderItems.orderId, orderIds),
+          inArray(orderItems.status, itemStatuses),
+          ...(station ? [eq(orderItems.station, station)] : []),
+        ),
+      )
+      .orderBy(asc(orderItems.lineNo));
+
+    const tableIds = [
+      ...new Set(
+        activeOrders.map((order) => order.tableId).filter((id): id is string => Boolean(id)),
+      ),
+    ];
+    const tables =
+      tableIds.length > 0
+        ? await tx
+            .select({ id: restaurantTables.id, label: restaurantTables.label })
+            .from(restaurantTables)
+            .where(inArray(restaurantTables.id, tableIds))
+        : [];
+    const tableLabels = new Map(tables.map((table) => [table.id, table.label]));
+
+    return activeOrders
       .map((order) => ({
         id: order.id,
         orderNo: order.orderNo,
-        tableLabel: order.table?.label ?? null,
+        tableLabel: order.tableId ? (tableLabels.get(order.tableId) ?? null) : null,
         channel: order.channel,
         firedAt: order.firedAt,
         allergyFlags: order.allergyFlags,
-        items: order.items.map((item) => ({
-          id: item.id,
-          nameSnapshot: item.nameSnapshot,
-          qty: item.qty,
-          station: item.station,
-          notes: item.notes,
-          allergyCallout: item.allergyCallout,
-          status: item.status,
-        })),
-      }));
+        items: lineRows
+          .filter((item) => item.orderId === order.id)
+          .map((item) => ({
+            id: item.id,
+            nameSnapshot: item.nameSnapshot,
+            qty: item.qty,
+            station: item.station,
+            notes: item.notes,
+            allergyCallout: item.allergyCallout,
+            status: item.status,
+          })),
+      }))
+      .filter((order) => order.items.length > 0);
   }
 
   /** Payments facade: an order a guest session owns, for pay/split/tip/receipt. */
   async getGuestOrderForPayment(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     orderId: string,
     guestSessionId: string,
   ): Promise<{
@@ -867,66 +941,89 @@ export class OrderingService {
     branchId: string;
     tableId: string | null;
     orderNo: string;
-    total: PrismaNs.Decimal;
+    total: Decimal;
     currency: string;
     status: string;
   } | null> {
-    return tx.order.findFirst({
-      where: { id: orderId, guestSessionId },
-      select: {
-        id: true,
-        branchId: true,
-        tableId: true,
-        orderNo: true,
-        total: true,
-        currency: true,
-        status: true,
-      },
-    });
+    const [row] = await tx
+      .select({
+        id: orders.id,
+        branchId: orders.branchId,
+        tableId: orders.tableId,
+        orderNo: orders.orderNo,
+        total: orders.total,
+        currency: orders.currency,
+        status: orders.status,
+      })
+      .from(orders)
+      .where(and(eq(orders.id, orderId), eq(orders.guestSessionId, guestSessionId)))
+      .limit(1);
+    if (!row) return null;
+    return { ...row, total: new Decimal(row.total) };
   }
 
   async getOrderForSettlement(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     orderId: string,
   ): Promise<{
     id: string;
     branchId: string;
     tableId: string | null;
-    total: PrismaNs.Decimal;
+    total: Decimal;
     status: string;
   } | null> {
-    return tx.order.findFirst({
-      where: { id: orderId },
-      select: { id: true, branchId: true, tableId: true, total: true, status: true },
-    });
+    const [row] = await tx
+      .select({
+        id: orders.id,
+        branchId: orders.branchId,
+        tableId: orders.tableId,
+        total: orders.total,
+        status: orders.status,
+      })
+      .from(orders)
+      .where(eq(orders.id, orderId))
+      .limit(1);
+    if (!row) return null;
+    return { ...row, total: new Decimal(row.total) };
   }
 
   /** Receipt header for the guest surface (payments render, ordering owns the row). */
   async getOrderReceiptHeader(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     orderId: string,
     guestSessionId: string,
   ): Promise<{
     id: string;
     orderNo: string;
-    subtotal: PrismaNs.Decimal;
-    taxAmount: PrismaNs.Decimal;
-    serviceCharge: PrismaNs.Decimal;
-    discountAmount: PrismaNs.Decimal;
-    total: PrismaNs.Decimal;
+    subtotal: Decimal;
+    taxAmount: Decimal;
+    serviceCharge: Decimal;
+    discountAmount: Decimal;
+    total: Decimal;
   } | null> {
-    return tx.order.findFirst({
-      where: { id: orderId, guestSessionId },
-      select: {
-        id: true,
-        orderNo: true,
-        subtotal: true,
-        taxAmount: true,
-        serviceCharge: true,
-        discountAmount: true,
-        total: true,
-      },
-    });
+    const [row] = await tx
+      .select({
+        id: orders.id,
+        orderNo: orders.orderNo,
+        subtotal: orders.subtotal,
+        taxAmount: orders.taxAmount,
+        serviceCharge: orders.serviceCharge,
+        discountAmount: orders.discountAmount,
+        total: orders.total,
+      })
+      .from(orders)
+      .where(and(eq(orders.id, orderId), eq(orders.guestSessionId, guestSessionId)))
+      .limit(1);
+    if (!row) return null;
+    return {
+      id: row.id,
+      orderNo: row.orderNo,
+      subtotal: new Decimal(row.subtotal),
+      taxAmount: new Decimal(row.taxAmount),
+      serviceCharge: new Decimal(row.serviceCharge),
+      discountAmount: new Decimal(row.discountAmount),
+      total: new Decimal(row.total),
+    };
   }
 
   /**
@@ -934,26 +1031,26 @@ export class OrderingService {
    * order row, the `order.closed` event and the floor transition (ADR-001).
    */
   async closeOrderInTx(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     input: {
       orgId: string;
       orderId: string;
-      capturedTotal: PrismaNs.Decimal;
+      capturedTotal: Decimal;
       paymentIds: string[];
       actorId?: string | null;
     },
   ): Promise<boolean> {
-    const order = await tx.order.findFirst({ where: { id: input.orderId } });
+    const [order] = await tx.select().from(orders).where(eq(orders.id, input.orderId)).limit(1);
     if (!order) return false;
     if (order.status === 'closed') return true;
-    if (input.capturedTotal.lt(order.total)) return false;
+    if (input.capturedTotal.lt(new Decimal(order.total))) return false;
 
-    await tx.order.update({
-      where: { id: order.id },
-      data: { status: 'closed', closedAt: new Date() },
-    });
+    await tx
+      .update(orders)
+      .set({ status: 'closed', closedAt: new Date() })
+      .where(eq(orders.id, order.id));
 
-    await this.outbox.append(tx, {
+    await this.outbox.appendDrizzle(tx, {
       aggregateType: 'order',
       aggregateId: order.id,
       eventType: 'order.closed',
@@ -973,7 +1070,7 @@ export class OrderingService {
       await this.floor.markDirty(tx, { branchId: order.branchId, tableId: order.tableId });
     }
 
-    await this.audit.record(tx, {
+    await this.audit.recordDrizzle(tx, {
       orgId: input.orgId,
       branchId: order.branchId,
       actorId: input.actorId ?? null,
@@ -989,7 +1086,7 @@ export class OrderingService {
 
   /** KDS recall (UI-25) — re-fires lines, owned here because it writes order state. */
   async recallLinesInTx(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     input: {
       orgId: string;
       orderId: string;
@@ -998,10 +1095,7 @@ export class OrderingService {
       roleKey: string | null;
     },
   ): Promise<{ order_id: string; lines: Array<{ line_id: string; station: PrepStation }> }> {
-    const order = await tx.order.findFirst({
-      where: { id: input.orderId },
-      include: { items: true },
-    });
+    const order = await this.loadOrder(tx, input.orderId);
     if (!order) throw notFound('Order not found');
 
     const lines = order.items.filter(
@@ -1011,13 +1105,18 @@ export class OrderingService {
       throw conflict('nothing-to-recall', 'Nothing to recall', 'No matching live lines.');
     }
 
-    await tx.orderItem.updateMany({
-      where: { id: { in: lines.map((line) => line.id) } },
-      data: { status: 'fired' },
-    });
-    await tx.order.update({ where: { id: order.id }, data: { status: 'fired' } });
+    await tx
+      .update(orderItems)
+      .set({ status: 'fired' })
+      .where(
+        inArray(
+          orderItems.id,
+          lines.map((line) => line.id),
+        ),
+      );
+    await tx.update(orders).set({ status: 'fired' }).where(eq(orders.id, order.id));
 
-    await this.outbox.append(tx, {
+    await this.outbox.appendDrizzle(tx, {
       aggregateType: 'order',
       aggregateId: order.id,
       eventType: 'order.fired',
@@ -1032,7 +1131,7 @@ export class OrderingService {
       },
     });
 
-    await this.audit.record(tx, {
+    await this.audit.recordDrizzle(tx, {
       orgId: input.orgId,
       branchId: order.branchId,
       actorId: input.staffId,
@@ -1051,13 +1150,14 @@ export class OrderingService {
 
   /** KDS facade: a ticket line resolves to its order here, not in the kds module. */
   async bumpLineByLineIdInTx(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     input: { orgId: string; lineId: string; staffId: string; roleKey: string | null },
   ): Promise<{ line_id: string; order_id: string; status: 'ready'; order_ready: boolean }> {
-    const line = await tx.orderItem.findFirst({
-      where: { id: input.lineId },
-      select: { orderId: true },
-    });
+    const [line] = await tx
+      .select({ orderId: orderItems.orderId })
+      .from(orderItems)
+      .where(eq(orderItems.id, input.lineId))
+      .limit(1);
     if (!line) throw notFound('Order line not found');
     return this.bumpLineInTx(tx, {
       orgId: input.orgId,
@@ -1074,7 +1174,7 @@ export class OrderingService {
    * `ready` and writes `order.ready` in the same transaction.
    */
   async bumpLineInTx(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     input: {
       orgId: string;
       orderId: string;
@@ -1083,10 +1183,7 @@ export class OrderingService {
       roleKey: string | null;
     },
   ): Promise<{ line_id: string; order_id: string; status: 'ready'; order_ready: boolean }> {
-    const order = await tx.order.findFirst({
-      where: { id: input.orderId },
-      include: { items: { orderBy: { lineNo: 'asc' } } },
-    });
+    const order = await this.loadOrder(tx, input.orderId);
     if (!order) throw notFound('Order not found');
 
     const line = order.items.find((item) => item.id === input.lineId);
@@ -1096,9 +1193,9 @@ export class OrderingService {
     }
 
     if (line.status !== 'ready') {
-      await tx.orderItem.update({ where: { id: line.id }, data: { status: 'ready' } });
+      await tx.update(orderItems).set({ status: 'ready' }).where(eq(orderItems.id, line.id));
 
-      await this.outbox.append(tx, {
+      await this.outbox.appendDrizzle(tx, {
         aggregateType: 'order',
         aggregateId: order.id,
         eventType: 'order.line_bumped',
@@ -1110,17 +1207,15 @@ export class OrderingService {
         },
       });
 
-      await tx.orderEvent.create({
-        data: {
-          orderId: order.id,
-          eventType: 'line_bumped',
-          actorType: 'staff',
-          actorId: input.staffId,
-          payload: { line_id: line.id, station: line.station },
-        },
+      await tx.insert(orderEvents).values({
+        orderId: order.id,
+        eventType: 'line_bumped',
+        actorType: 'staff',
+        actorId: input.staffId,
+        payload: { line_id: line.id, station: line.station },
       });
 
-      await this.audit.record(tx, {
+      await this.audit.recordDrizzle(tx, {
         orgId: input.orgId,
         branchId: order.branchId,
         actorId: input.staffId,
@@ -1137,26 +1232,24 @@ export class OrderingService {
     const orderReady = allReady && live.length > 0;
 
     if (orderReady && order.status !== 'ready') {
-      await tx.order.update({ where: { id: order.id }, data: { status: 'ready' } });
-      await this.outbox.append(tx, {
+      await tx.update(orders).set({ status: 'ready' }).where(eq(orders.id, order.id));
+      await this.outbox.appendDrizzle(tx, {
         aggregateType: 'order',
         aggregateId: order.id,
         eventType: 'order.ready',
         branchId: order.branchId,
         payload: { order_id: order.id },
       });
-      await tx.orderEvent.create({
-        data: {
-          orderId: order.id,
-          eventType: 'ready',
-          actorType: 'system',
-          payload: {},
-        },
+      await tx.insert(orderEvents).values({
+        orderId: order.id,
+        eventType: 'ready',
+        actorType: 'system',
+        payload: {},
       });
     } else if (!orderReady) {
       const anyReady = live.some((item) => item.id === line.id || item.status === 'ready');
       if (anyReady && order.status !== 'partially_ready') {
-        await tx.order.update({ where: { id: order.id }, data: { status: 'partially_ready' } });
+        await tx.update(orders).set({ status: 'partially_ready' }).where(eq(orders.id, order.id));
       }
     }
 
@@ -1167,8 +1260,95 @@ export class OrderingService {
   // Internals
   // -------------------------------------------------------------------------
 
+  /**
+   * Explicit relation load (Drizzle has no `include`). Queries run sequentially:
+   * one pg client cannot execute two statements at once (ADR-011).
+   */
+  private async hydrateOrder(
+    tx: Transaction,
+    order: OrderBaseRow,
+    options: { events?: boolean } = {},
+  ): Promise<OrderRow> {
+    const itemRows = await tx
+      .select()
+      .from(orderItems)
+      .where(eq(orderItems.orderId, order.id))
+      .orderBy(asc(orderItems.lineNo));
+
+    const itemIds = itemRows.map((item) => item.id);
+    const modifierRows =
+      itemIds.length > 0
+        ? await tx
+            .select()
+            .from(orderItemModifiers)
+            .where(inArray(orderItemModifiers.orderItemId, itemIds))
+        : [];
+
+    const menuIds = [...new Set(itemRows.map((item) => item.menuItemId))];
+    const prepRows =
+      menuIds.length > 0
+        ? await tx
+            .select({ id: menuItems.id, prepMinutes: menuItems.prepMinutes })
+            .from(menuItems)
+            .where(inArray(menuItems.id, menuIds))
+        : [];
+    const prepById = new Map(prepRows.map((row) => [row.id, row.prepMinutes]));
+
+    const tableId = order.tableId;
+    const table = tableId
+      ? ((
+          await tx
+            .select({ id: restaurantTables.id, label: restaurantTables.label })
+            .from(restaurantTables)
+            .where(eq(restaurantTables.id, tableId))
+            .limit(1)
+        )[0] ?? null)
+      : null;
+
+    const events = options.events
+      ? await tx
+          .select({
+            eventType: orderEvents.eventType,
+            actorType: orderEvents.actorType,
+            occurredAt: orderEvents.occurredAt,
+            payload: orderEvents.payload,
+          })
+          .from(orderEvents)
+          .where(eq(orderEvents.orderId, order.id))
+          .orderBy(asc(orderEvents.id))
+          .limit(100)
+      : undefined;
+
+    const modifiersByItem = new Map<string, OrderItemModifierRow[]>();
+    for (const modifier of modifierRows) {
+      const list = modifiersByItem.get(modifier.orderItemId) ?? [];
+      list.push(modifier);
+      modifiersByItem.set(modifier.orderItemId, list);
+    }
+
+    return {
+      ...order,
+      items: itemRows.map((item) => ({
+        ...item,
+        modifiers: modifiersByItem.get(item.id) ?? [],
+        menuItem:
+          prepById.get(item.menuItemId) === undefined
+            ? null
+            : { prepMinutes: prepById.get(item.menuItemId) ?? 0 },
+      })),
+      table: table ?? null,
+      ...(events ? { events } : {}),
+    };
+  }
+
+  private async loadOrder(tx: Transaction, orderId: string): Promise<OrderRow | null> {
+    const [order] = await tx.select().from(orders).where(eq(orders.id, orderId)).limit(1);
+    if (!order) return null;
+    return this.hydrateOrder(tx, order);
+  }
+
   private async persistOrder(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     input: {
       orgId: string;
       branchId: string;
@@ -1182,8 +1362,8 @@ export class OrderingService {
       allergyFlags: string[];
       branch: {
         code: string;
-        taxRate: PrismaNs.Decimal;
-        serviceChargeRate: PrismaNs.Decimal;
+        taxRate: Decimal;
+        serviceChargeRate: Decimal;
         currency: string;
         timezone: string;
       };
@@ -1207,67 +1387,70 @@ export class OrderingService {
     const allergyCallout = this.allergyCallout(input.allergyFlags);
     const placedAt = new Date();
 
-    const row = await tx.order.create({
-      data: {
-        id: orderId,
-        branchId: input.branchId,
-        tableId: input.tableId,
-        guestSessionId: input.guestSessionId,
-        serverStaffId: input.serverStaffId,
-        orderNo,
-        businessDate: businessDateAsDate(day),
-        channel: input.channel,
-        status: 'placed',
-        subtotal: totals.subtotal,
-        taxAmount: totals.tax,
-        serviceCharge: totals.service,
-        discountAmount: totals.discount,
-        total: totals.total,
-        currency: input.branch.currency,
-        allergyFlags: input.allergyFlags,
-        placedAt,
-        items: {
-          create: input.lines.map((line, index) => ({
-            id: randomUUID(),
-            menuItemId: line.menuItemId,
-            lineNo: index + 1,
-            nameSnapshot: line.nameSnapshot,
-            unitPriceSnapshot: line.unitPrice,
-            qty: line.qty,
-            status: 'pending',
-            station: line.station,
-            notes: line.notes,
-            allergyCallout,
-            modifiers: {
-              create: line.modifiers.map((modifier) => ({
-                modifierId: modifier.id,
-                nameSnapshot: modifier.name,
-                priceDeltaSnapshot: modifier.priceDelta,
-              })),
-            },
-          })),
-        },
-      },
-      include: orderInclude,
+    await tx.insert(orders).values({
+      id: orderId,
+      branchId: input.branchId,
+      tableId: input.tableId,
+      guestSessionId: input.guestSessionId,
+      serverStaffId: input.serverStaffId,
+      orderNo,
+      businessDate: day,
+      channel: input.channel,
+      status: 'placed',
+      subtotal: money(totals.subtotal),
+      taxAmount: money(totals.tax),
+      serviceCharge: money(totals.service),
+      discountAmount: money(totals.discount),
+      total: money(totals.total),
+      currency: input.branch.currency,
+      allergyFlags: input.allergyFlags,
+      placedAt,
     });
 
-    await tx.orderEvent.create({
-      data: {
-        orderId,
-        eventType: 'placed',
-        actorType: input.actorType,
-        actorId: input.actorId,
-        payload: { channel: input.channel },
-      },
+    const lineRows = input.lines.map((line, index) => ({
+      id: randomUUID(),
+      orderId,
+      menuItemId: line.menuItemId,
+      lineNo: index + 1,
+      nameSnapshot: line.nameSnapshot,
+      unitPriceSnapshot: money(line.unitPrice),
+      qty: line.qty,
+      status: 'pending',
+      station: line.station,
+      notes: line.notes,
+      allergyCallout,
+    }));
+    await tx.insert(orderItems).values(lineRows);
+
+    const modifierRows = input.lines.flatMap((line, index) =>
+      line.modifiers.map((modifier) => ({
+        orderItemId: lineRows[index]?.id ?? randomUUID(),
+        modifierId: modifier.id,
+        nameSnapshot: modifier.name,
+        priceDeltaSnapshot: money(modifier.priceDelta),
+      })),
+    );
+    if (modifierRows.length > 0) {
+      await tx.insert(orderItemModifiers).values(modifierRows);
+    }
+
+    await tx.insert(orderEvents).values({
+      orderId,
+      eventType: 'placed',
+      actorType: input.actorType,
+      actorId: input.actorId,
+      payload: { channel: input.channel },
     });
 
-    return { row: row as OrderRow };
+    const row = await this.loadOrder(tx, orderId);
+    if (!row) throw new Error('order load after insert returned no row');
+    return { row };
   }
 
   private async applyVoid(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     input: {
-      order: Order & { items: OrderItem[] };
+      order: OrderRow;
       lineId: string;
       reason: string;
       approvedBy: string | null;
@@ -1279,29 +1462,33 @@ export class OrderingService {
     const line = input.order.items.find((item) => item.id === input.lineId);
     if (!line || line.status === 'voided') return;
 
-    await tx.orderItem.update({
-      where: { id: line.id },
-      data: { status: 'voided', voidReason: input.reason },
-    });
+    await tx
+      .update(orderItems)
+      .set({ status: 'voided', voidReason: input.reason })
+      .where(eq(orderItems.id, line.id));
 
-    const rows = await tx.orderItem.findMany({
-      where: { orderId: input.order.id },
-      select: { unitPriceSnapshot: true, qty: true, status: true },
-    });
+    const rows = await tx
+      .select({
+        unitPriceSnapshot: orderItems.unitPriceSnapshot,
+        qty: orderItems.qty,
+        status: orderItems.status,
+      })
+      .from(orderItems)
+      .where(eq(orderItems.orderId, input.order.id));
     const live = rows.filter((row) => row.status !== 'voided');
     const branch = await this.tenancy.orderContext(tx, input.orgId, input.order.branchId);
     const totals = computeTotalsFromRows(live, branch.taxRate, branch.serviceChargeRate);
-    await tx.order.update({
-      where: { id: input.order.id },
-      data: {
-        subtotal: totals.subtotal,
-        taxAmount: totals.tax,
-        serviceCharge: totals.service,
-        total: totals.total,
-      },
-    });
+    await tx
+      .update(orders)
+      .set({
+        subtotal: money(totals.subtotal),
+        taxAmount: money(totals.tax),
+        serviceCharge: money(totals.service),
+        total: money(totals.total),
+      })
+      .where(eq(orders.id, input.order.id));
 
-    await this.outbox.append(tx, {
+    await this.outbox.appendDrizzle(tx, {
       aggregateType: 'order',
       aggregateId: input.order.id,
       eventType: 'order.item_voided',
@@ -1314,17 +1501,15 @@ export class OrderingService {
       },
     });
 
-    await tx.orderEvent.create({
-      data: {
-        orderId: input.order.id,
-        eventType: 'voided',
-        actorType: 'staff',
-        actorId: input.staffId,
-        payload: { line_id: line.id, reason: input.reason },
-      },
+    await tx.insert(orderEvents).values({
+      orderId: input.order.id,
+      eventType: 'voided',
+      actorType: 'staff',
+      actorId: input.staffId,
+      payload: { line_id: line.id, reason: input.reason },
     });
 
-    await this.audit.record(tx, {
+    await this.audit.recordDrizzle(tx, {
       orgId: input.orgId,
       branchId: input.order.branchId,
       actorId: input.staffId,
@@ -1344,22 +1529,20 @@ export class OrderingService {
    * both the reset boundary and part of the unique key.
    */
   private async nextOrderNo(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     branchId: string,
     tableId: string | null,
     branchCode: string,
     day: string,
   ): Promise<string> {
     // Serialises concurrent creates for the same branch without a counter table.
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${branchId}))`;
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${branchId}))`);
 
-    const rows = await tx.$queryRaw<Array<{ count: number }>>`
-      SELECT count(*)::int AS count
-      FROM orders
-      WHERE branch_id = ${branchId}::uuid
-        AND business_date = ${day}::date
-    `;
-    const sequence = (rows[0]?.count ?? 0) + 1;
+    const [countRow] = await tx
+      .select({ count: sql<number>`count(*)::int` })
+      .from(orders)
+      .where(and(eq(orders.branchId, branchId), eq(orders.businessDate, day)));
+    const sequence = (countRow?.count ?? 0) + 1;
 
     let prefix = branchCode.toUpperCase() || 'ORD';
     if (tableId) {
@@ -1413,13 +1596,13 @@ export class OrderingService {
     };
   }
 
-  private toSummary(row: OrderRow): OrderSummary {
+  private toSummary(row: OrderBaseRow): OrderSummary {
     return {
       id: row.id,
       order_no: row.orderNo,
       status: row.status as OrderSummary['status'],
       channel: row.channel as OrderChannel,
-      estimated_prep_min: estimatePrep(row),
+      estimated_prep_min: estimatePrep(row as OrderRow),
       total: money(row.total),
       currency: row.currency as OrderSummary['currency'],
       placed_at: row.placedAt?.toISOString() ?? null,

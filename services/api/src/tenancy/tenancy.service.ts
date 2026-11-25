@@ -1,9 +1,18 @@
 import { Injectable } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
-import { Prisma as PrismaNs } from '@prisma/client';
 import QRCode from 'qrcode';
 import { z } from 'zod';
-import { asI18n, asJsonObject, asc, branches, eq, money, restaurantTables } from '@rms/db/drizzle';
+import {
+  asI18n,
+  asJsonObject,
+  asc,
+  branches,
+  decimal,
+  eq,
+  money,
+  organizations,
+  restaurantTables,
+} from '@rms/db/drizzle';
+import type { Decimal, Transaction } from '@rms/db/drizzle';
 import { conflict, notFound } from '../platform/problems.js';
 import { TenantService } from '../platform/tenant.service.js';
 import { AuditService } from '../audit/audit.service.js';
@@ -24,31 +33,45 @@ export class TenancyService {
 
   /**
    * Tenancy facade for other modules: pricing/currency context needed to total an
-   * order, without importing the Branch model elsewhere (ADR-001).
-   *
-   * Still Prisma-shaped because `ordering` calls it inside its Prisma
-   * transaction; it moves to Drizzle together with that module (P1-6 step 3).
+   * order, without importing the Branch model elsewhere (ADR-001, ADR-011).
    */
   async orderContext(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     orgId: string,
     branchId: string,
   ): Promise<{
     code: string;
-    taxRate: PrismaNs.Decimal;
-    serviceChargeRate: PrismaNs.Decimal;
+    taxRate: Decimal;
+    serviceChargeRate: Decimal;
     currency: string;
     timezone: string;
   }> {
-    const branch = await tx.branch.findUniqueOrThrow({
-      where: { id: branchId },
-      select: { code: true, taxRate: true, serviceChargeRate: true, timezone: true },
-    });
-    const organization = await tx.organization.findUniqueOrThrow({
-      where: { id: orgId },
-      select: { currency: true },
-    });
-    return { ...branch, currency: organization.currency };
+    const [branch] = await tx
+      .select({
+        code: branches.code,
+        taxRate: branches.taxRate,
+        serviceChargeRate: branches.serviceChargeRate,
+        timezone: branches.timezone,
+      })
+      .from(branches)
+      .where(eq(branches.id, branchId))
+      .limit(1);
+    if (!branch) throw notFound('Branch not found');
+
+    const [organization] = await tx
+      .select({ currency: organizations.currency })
+      .from(organizations)
+      .where(eq(organizations.id, orgId))
+      .limit(1);
+    if (!organization) throw notFound('Organization not found');
+
+    return {
+      code: branch.code,
+      taxRate: decimal(branch.taxRate),
+      serviceChargeRate: decimal(branch.serviceChargeRate),
+      timezone: branch.timezone,
+      currency: organization.currency,
+    };
   }
 
   async listBranches(orgId: string): Promise<Array<Record<string, unknown>>> {

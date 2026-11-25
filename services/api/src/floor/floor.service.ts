@@ -1,17 +1,31 @@
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
-import { Prisma as PrismaNs } from '@prisma/client';
+import {
+  and,
+  asc,
+  Decimal,
+  desc,
+  eq,
+  floorZones,
+  gte,
+  inArray,
+  money,
+  orders,
+  payments,
+  reservations,
+  restaurantTables,
+  shifts,
+  sql,
+} from '@rms/db/drizzle';
+import type { Transaction } from '@rms/db/drizzle';
 import { TABLE_STATUSES } from '@rms/shared-types';
-import type { Shift } from '@rms/shared-types';
-
-type TableStatus = (typeof TABLE_STATUSES)[number];
-import type { FloorResponse as FloorResponseType } from '@rms/shared-types';
-import { money } from '../platform/money.js';
+import type { FloorResponse as FloorResponseType, Shift } from '@rms/shared-types';
 import { conflict, notFound } from '../platform/problems.js';
 import { TenantService } from '../platform/tenant.service.js';
 import { OutboxService } from '../events/outbox.service.js';
 import { AuditService } from '../audit/audit.service.js';
+
+type TableStatus = (typeof TABLE_STATUSES)[number];
 
 const OPEN_ORDER_STATUSES = ['placed', 'fired', 'partially_ready', 'ready', 'served', 'unpaid'];
 
@@ -23,10 +37,22 @@ const ALLOWED_TRANSITIONS: Record<string, readonly string[]> = {
   blocked: ['available'],
 };
 
+type TableRow = typeof restaurantTables.$inferSelect;
+type ShiftRow = typeof shifts.$inferSelect;
+
+function shapeOf(value: string): 'square' | 'round' | 'rect' {
+  return (['square', 'round', 'rect'] as const).includes(value as 'square')
+    ? (value as 'square' | 'round' | 'rect')
+    : 'square';
+}
+
 /**
  * Floor bounded context (ADR-001): owns `restaurant_tables` and `floor_zones`.
  * Ordering calls `markOccupied` inside its own transaction instead of writing the
  * table row directly.
+ *
+ * Every write runs on the Drizzle tenant transaction (ADR-011); facade methods
+ * accept the caller's `Transaction` so the domain write and outbox commit once.
  */
 @Injectable()
 export class FloorService {
@@ -37,20 +63,23 @@ export class FloorService {
   ) {}
 
   async getFloor(orgId: string, branchId: string): Promise<FloorResponseType> {
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const [zones, tables, openOrders] = await Promise.all([
-        tx.floorZone.findMany({
-          where: { branchId },
-          orderBy: { sort: 'asc' },
-          include: { tables: { orderBy: { label: 'asc' } } },
-        }),
-        tx.restaurantTable.findMany({ where: { branchId }, orderBy: { label: 'asc' } }),
-        tx.order.findMany({
-          where: { branchId, status: { in: OPEN_ORDER_STATUSES } },
-          select: { id: true, tableId: true, createdAt: true },
-          orderBy: { createdAt: 'asc' },
-        }),
-      ]);
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      // A pg client cannot execute two statements at once; keep these sequential.
+      const zones = await tx
+        .select()
+        .from(floorZones)
+        .where(eq(floorZones.branchId, branchId))
+        .orderBy(asc(floorZones.sort));
+      const tables = await tx
+        .select()
+        .from(restaurantTables)
+        .where(eq(restaurantTables.branchId, branchId))
+        .orderBy(asc(restaurantTables.label));
+      const openOrders = await tx
+        .select({ id: orders.id, tableId: orders.tableId, createdAt: orders.createdAt })
+        .from(orders)
+        .where(and(eq(orders.branchId, branchId), inArray(orders.status, OPEN_ORDER_STATUSES)))
+        .orderBy(asc(orders.createdAt));
 
       const openByTable = new Map<string, string>();
       for (const order of openOrders) {
@@ -58,16 +87,12 @@ export class FloorService {
           openByTable.set(order.tableId, order.id);
       }
 
-      const toWire = (
-        table: (typeof tables)[number],
-      ): FloorResponseType['zones'][number]['tables'][number] => ({
+      const toWire = (table: TableRow): FloorResponseType['zones'][number]['tables'][number] => ({
         id: table.id,
         zone_id: table.zoneId,
         label: table.label,
         seats: table.seats,
-        shape: (['square', 'round', 'rect'] as const).includes(table.shape as 'square')
-          ? (table.shape as 'square' | 'round' | 'rect')
-          : 'square',
+        shape: shapeOf(table.shape),
         x: table.x,
         y: table.y,
         status: table.status as TableStatus,
@@ -78,7 +103,7 @@ export class FloorService {
         id: zone.id,
         name: zone.name,
         sort: zone.sort,
-        tables: zone.tables.map(toWire),
+        tables: tables.filter((table) => table.zoneId === zone.id).map(toWire),
       }));
 
       // Tables are optional members of a zone; render orphans under a stable bucket.
@@ -105,12 +130,19 @@ export class FloorService {
     actorId: string;
     actorRole: string | null;
   }): Promise<FloorResponseType['zones'][number]['tables'][number]> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: [input.branchId] },
       async (tx) => {
-        const table = await tx.restaurantTable.findFirst({
-          where: { id: input.tableId, branchId: input.branchId },
-        });
+        const [table] = await tx
+          .select()
+          .from(restaurantTables)
+          .where(
+            and(
+              eq(restaurantTables.id, input.tableId),
+              eq(restaurantTables.branchId, input.branchId),
+            ),
+          )
+          .limit(1);
         if (!table) throw notFound('Table not found');
 
         const allowed = ALLOWED_TRANSITIONS[table.status] ?? [];
@@ -122,18 +154,21 @@ export class FloorService {
           );
         }
 
-        const openOrder = await tx.order.findFirst({
-          where: { tableId: table.id, status: { in: OPEN_ORDER_STATUSES } },
-          select: { id: true },
-          orderBy: { createdAt: 'asc' },
-        });
+        const [openOrder] = await tx
+          .select({ id: orders.id })
+          .from(orders)
+          .where(and(eq(orders.tableId, table.id), inArray(orders.status, OPEN_ORDER_STATUSES)))
+          .orderBy(asc(orders.createdAt))
+          .limit(1);
 
-        const updated = await tx.restaurantTable.update({
-          where: { id: table.id },
-          data: { status: input.status },
-        });
+        const [updated] = await tx
+          .update(restaurantTables)
+          .set({ status: input.status })
+          .where(eq(restaurantTables.id, table.id))
+          .returning();
+        if (!updated) throw notFound('Table not found');
 
-        await this.outbox.append(tx, {
+        await this.outbox.appendDrizzle(tx, {
           aggregateType: 'restaurant_table',
           aggregateId: table.id,
           eventType: 'table.status_changed',
@@ -147,7 +182,7 @@ export class FloorService {
           },
         });
 
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: input.orgId,
           branchId: input.branchId,
           actorId: input.actorId,
@@ -164,9 +199,7 @@ export class FloorService {
           zone_id: updated.zoneId,
           label: updated.label,
           seats: updated.seats,
-          shape: (['square', 'round', 'rect'] as const).includes(updated.shape as 'square')
-            ? (updated.shape as 'square' | 'round' | 'rect')
-            : 'square',
+          shape: shapeOf(updated.shape),
           x: updated.x,
           y: updated.y,
           status: updated.status as TableStatus,
@@ -181,20 +214,31 @@ export class FloorService {
    * floor delta in the same commit (ADR-003).
    */
   async markOccupied(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     input: { branchId: string; tableId: string; orderId: string },
   ): Promise<void> {
-    const table = await tx.restaurantTable.findFirst({
-      where: { id: input.tableId, branchId: input.branchId },
-      select: { id: true, label: true, seats: true, status: true },
-    });
+    const [table] = await tx
+      .select({
+        id: restaurantTables.id,
+        label: restaurantTables.label,
+        seats: restaurantTables.seats,
+        status: restaurantTables.status,
+      })
+      .from(restaurantTables)
+      .where(
+        and(eq(restaurantTables.id, input.tableId), eq(restaurantTables.branchId, input.branchId)),
+      )
+      .limit(1);
     if (!table) return;
 
     if (table.status !== 'occupied') {
-      await tx.restaurantTable.update({ where: { id: table.id }, data: { status: 'occupied' } });
+      await tx
+        .update(restaurantTables)
+        .set({ status: 'occupied' })
+        .where(eq(restaurantTables.id, table.id));
     }
 
-    await this.outbox.append(tx, {
+    await this.outbox.appendDrizzle(tx, {
       aggregateType: 'restaurant_table',
       aggregateId: table.id,
       eventType: 'table.status_changed',
@@ -213,18 +257,26 @@ export class FloorService {
    * Called by payments when an order settles: the table becomes `dirty` and the floor
    * widget updates in the same commit.
    */
-  async markDirty(
-    tx: Prisma.TransactionClient,
-    input: { branchId: string; tableId: string },
-  ): Promise<void> {
-    const table = await tx.restaurantTable.findFirst({
-      where: { id: input.tableId, branchId: input.branchId },
-      select: { id: true, label: true, seats: true, status: true },
-    });
+  async markDirty(tx: Transaction, input: { branchId: string; tableId: string }): Promise<void> {
+    const [table] = await tx
+      .select({
+        id: restaurantTables.id,
+        label: restaurantTables.label,
+        seats: restaurantTables.seats,
+        status: restaurantTables.status,
+      })
+      .from(restaurantTables)
+      .where(
+        and(eq(restaurantTables.id, input.tableId), eq(restaurantTables.branchId, input.branchId)),
+      )
+      .limit(1);
     if (!table || table.status === 'dirty') return;
 
-    await tx.restaurantTable.update({ where: { id: table.id }, data: { status: 'dirty' } });
-    await this.outbox.append(tx, {
+    await tx
+      .update(restaurantTables)
+      .set({ status: 'dirty' })
+      .where(eq(restaurantTables.id, table.id));
+    await this.outbox.appendDrizzle(tx, {
       aggregateType: 'restaurant_table',
       aggregateId: table.id,
       eventType: 'table.status_changed',
@@ -241,15 +293,16 @@ export class FloorService {
 
   /** Floor facade: table label for receipts/help requests, without foreign model access. */
   async tableLabel(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     branchId: string,
     tableId: string,
   ): Promise<{ id: string; label: string } | null> {
-    const table = await tx.restaurantTable.findFirst({
-      where: { id: tableId, branchId },
-      select: { id: true, label: true },
-    });
-    return table;
+    const [table] = await tx
+      .select({ id: restaurantTables.id, label: restaurantTables.label })
+      .from(restaurantTables)
+      .where(and(eq(restaurantTables.id, tableId), eq(restaurantTables.branchId, branchId)))
+      .limit(1);
+    return table ?? null;
   }
 
   /** MGT-04: replace a branch's zones/tables atomically (SCR-12, UI-30). */
@@ -272,13 +325,17 @@ export class FloorService {
     }>;
   }): Promise<FloorResponseType> {
     try {
-      await this.tenant.transactionFor(
+      await this.tenant.drizzleTransactionFor(
         { orgId: input.orgId, branchIds: [input.branchId] },
         async (tx) => {
-          const [existingZones, existingTables] = await Promise.all([
-            tx.floorZone.findMany({ where: { branchId: input.branchId } }),
-            tx.restaurantTable.findMany({ where: { branchId: input.branchId } }),
-          ]);
+          const existingZones = await tx
+            .select()
+            .from(floorZones)
+            .where(eq(floorZones.branchId, input.branchId));
+          const existingTables = await tx
+            .select()
+            .from(restaurantTables)
+            .where(eq(restaurantTables.branchId, input.branchId));
 
           const keptTableIds = new Set(
             input.zones
@@ -288,19 +345,22 @@ export class FloorService {
           const removedTables = existingTables.filter((table) => !keptTableIds.has(table.id));
           if (removedTables.length > 0) {
             const ids = removedTables.map((table) => table.id);
-            const [openOrder, reservation] = await Promise.all([
-              tx.order.findFirst({
-                where: { tableId: { in: ids }, status: { in: OPEN_ORDER_STATUSES } },
-                select: { orderNo: true },
-              }),
-              tx.reservation.findFirst({
-                where: {
-                  tableId: { in: ids },
-                  status: { in: ['pending', 'confirmed', 'seated'] },
-                },
-                select: { id: true },
-              }),
-            ]);
+            // Sequential queries: one pg connection cannot run two at once.
+            const [openOrder] = await tx
+              .select({ orderNo: orders.orderNo })
+              .from(orders)
+              .where(and(inArray(orders.tableId, ids), inArray(orders.status, OPEN_ORDER_STATUSES)))
+              .limit(1);
+            const [reservation] = await tx
+              .select({ id: reservations.id })
+              .from(reservations)
+              .where(
+                and(
+                  inArray(reservations.tableId, ids),
+                  inArray(reservations.status, ['pending', 'confirmed', 'seated']),
+                ),
+              )
+              .limit(1);
             if (openOrder) {
               throw conflict(
                 'table-in-use',
@@ -315,7 +375,7 @@ export class FloorService {
                 'Cancel or move the reservation before removing the table.',
               );
             }
-            await tx.restaurantTable.deleteMany({ where: { id: { in: ids } } });
+            await tx.delete(restaurantTables).where(inArray(restaurantTables.id, ids));
           }
 
           const keptZoneIds = new Set(
@@ -323,59 +383,62 @@ export class FloorService {
           );
           const removedZones = existingZones.filter((zone) => !keptZoneIds.has(zone.id));
           if (removedZones.length > 0) {
-            await tx.floorZone.deleteMany({
-              where: { id: { in: removedZones.map((zone) => zone.id) } },
-            });
+            await tx.delete(floorZones).where(
+              inArray(
+                floorZones.id,
+                removedZones.map((zone) => zone.id),
+              ),
+            );
           }
 
           const existingZoneIds = new Set(existingZones.map((zone) => zone.id));
           for (const zone of input.zones) {
             let zoneId: string;
             if (zone.id && existingZoneIds.has(zone.id)) {
-              await tx.floorZone.update({
-                where: { id: zone.id },
-                data: { name: zone.name, sort: zone.sort },
-              });
+              await tx
+                .update(floorZones)
+                .set({ name: zone.name, sort: zone.sort })
+                .where(eq(floorZones.id, zone.id));
               zoneId = zone.id;
             } else {
-              const created = await tx.floorZone.create({
-                data: { branchId: input.branchId, name: zone.name, sort: zone.sort },
-              });
+              const [created] = await tx
+                .insert(floorZones)
+                .values({ branchId: input.branchId, name: zone.name, sort: zone.sort })
+                .returning({ id: floorZones.id });
+              if (!created) throw new Error('floor zone insert returned no row');
               zoneId = created.id;
             }
 
             for (const table of zone.tables) {
               const existing = existingTables.find((row) => row.id === table.id);
               if (existing) {
-                await tx.restaurantTable.update({
-                  where: { id: existing.id },
-                  data: {
+                await tx
+                  .update(restaurantTables)
+                  .set({
                     zoneId,
                     label: table.label,
                     seats: table.seats,
                     shape: table.shape,
                     x: table.x,
                     y: table.y,
-                  },
-                });
+                  })
+                  .where(eq(restaurantTables.id, existing.id));
               } else {
-                await tx.restaurantTable.create({
-                  data: {
-                    branchId: input.branchId,
-                    zoneId,
-                    label: table.label,
-                    seats: table.seats,
-                    shape: table.shape,
-                    x: table.x,
-                    y: table.y,
-                    qrToken: `qr-${randomUUID()}`,
-                  },
+                await tx.insert(restaurantTables).values({
+                  branchId: input.branchId,
+                  zoneId,
+                  label: table.label,
+                  seats: table.seats,
+                  shape: table.shape,
+                  x: table.x,
+                  y: table.y,
+                  qrToken: `qr-${randomUUID()}`,
                 });
               }
             }
           }
 
-          await this.audit.record(tx, {
+          await this.audit.recordDrizzle(tx, {
             orgId: input.orgId,
             branchId: input.branchId,
             actorId: input.staffId,
@@ -391,12 +454,7 @@ export class FloorService {
         },
       );
     } catch (error) {
-      if (
-        typeof error === 'object' &&
-        error !== null &&
-        'code' in error &&
-        (error as { code?: string }).code === 'P2002'
-      ) {
+      if (isUniqueViolation(error)) {
         throw conflict(
           'duplicate-table-label',
           'Two tables share a label',
@@ -409,11 +467,19 @@ export class FloorService {
   }
 
   async currentShift(orgId: string, branchId: string, staffId: string): Promise<Shift | null> {
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const shift = await tx.shift.findFirst({
-        where: { branchId, staffId, status: 'open' },
-        orderBy: { openedAt: 'desc' },
-      });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const [shift] = await tx
+        .select()
+        .from(shifts)
+        .where(
+          and(
+            eq(shifts.branchId, branchId),
+            eq(shifts.staffId, staffId),
+            eq(shifts.status, 'open'),
+          ),
+        )
+        .orderBy(desc(shifts.openedAt))
+        .limit(1);
       return shift ? this.toShift(shift) : null;
     });
   }
@@ -427,43 +493,55 @@ export class FloorService {
     countedCash: string;
     actorRole: string | null;
   }): Promise<Shift & { variance: string }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: [input.branchId] },
       async (tx) => {
-        const shift = await tx.shift.findFirst({
-          where: { id: input.shiftId, branchId: input.branchId, staffId: input.staffId },
-        });
+        const [shift] = await tx
+          .select()
+          .from(shifts)
+          .where(
+            and(
+              eq(shifts.id, input.shiftId),
+              eq(shifts.branchId, input.branchId),
+              eq(shifts.staffId, input.staffId),
+            ),
+          )
+          .limit(1);
         if (!shift) throw notFound('Shift not found');
         if (shift.status !== 'open') {
           throw conflict('shift-closed', 'Shift already closed', 'This shift is no longer open.');
         }
 
-        const cash = await tx.payment.aggregate({
-          where: {
-            branchId: input.branchId,
-            method: 'cash',
-            status: 'captured',
-            capturedAt: { gte: shift.openedAt },
-          },
-          _sum: { amount: true },
-        });
+        const [cash] = await tx
+          .select({ total: sql<string>`coalesce(sum(${payments.amount}), '0')` })
+          .from(payments)
+          .where(
+            and(
+              eq(payments.branchId, input.branchId),
+              eq(payments.method, 'cash'),
+              eq(payments.status, 'captured'),
+              gte(payments.capturedAt, shift.openedAt),
+            ),
+          );
 
-        const expected = new PrismaNs.Decimal(shift.openingFloat).add(cash._sum.amount ?? 0);
-        const counted = new PrismaNs.Decimal(input.countedCash);
-        const variance = counted.sub(expected).toDecimalPlaces(2, PrismaNs.Decimal.ROUND_HALF_UP);
+        const expected: Decimal = new Decimal(shift.openingFloat).add(cash?.total ?? '0');
+        const counted: Decimal = new Decimal(input.countedCash);
+        const variance = counted.sub(expected).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 
-        const closed = await tx.shift.update({
-          where: { id: shift.id },
-          data: {
+        const [closed] = await tx
+          .update(shifts)
+          .set({
             closedAt: new Date(),
-            countedCash: counted,
-            expectedCash: expected,
-            cashVariance: variance,
+            countedCash: money(counted),
+            expectedCash: money(expected),
+            cashVariance: money(variance),
             status: 'closed',
-          },
-        });
+          })
+          .where(eq(shifts.id, shift.id))
+          .returning();
+        if (!closed) throw notFound('Shift not found');
 
-        await this.outbox.append(tx, {
+        await this.outbox.appendDrizzle(tx, {
           aggregateType: 'shift',
           aggregateId: shift.id,
           eventType: 'shift.closed',
@@ -475,7 +553,7 @@ export class FloorService {
           },
         });
 
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: input.orgId,
           branchId: input.branchId,
           actorId: input.staffId,
@@ -492,18 +570,7 @@ export class FloorService {
     );
   }
 
-  private toShift(shift: {
-    id: string;
-    branchId: string;
-    staffId: string;
-    openedAt: Date;
-    closedAt: Date | null;
-    openingFloat: PrismaNs.Decimal;
-    countedCash: PrismaNs.Decimal | null;
-    expectedCash: PrismaNs.Decimal | null;
-    cashVariance: PrismaNs.Decimal | null;
-    status: string;
-  }): Shift {
+  private toShift(shift: ShiftRow): Shift {
     return {
       id: shift.id,
       branch_id: shift.branchId,
@@ -517,4 +584,18 @@ export class FloorService {
       status: shift.status === 'closed' ? 'closed' : 'open',
     };
   }
+}
+
+/**
+ * Drizzle wraps driver errors in `DrizzleQueryError`; the Postgres unique
+ * violation is on `cause`. Keep the Prisma `P2002` branch for any residual code.
+ */
+function isUniqueViolation(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && typeof current === 'object' && current !== null; depth += 1) {
+    const code = (current as { code?: unknown }).code;
+    if (code === 'P2002' || code === '23505') return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }
