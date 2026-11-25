@@ -1,5 +1,13 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma as PrismaNs } from '@prisma/client';
+import {
+  and,
+  branchInventory,
+  Decimal,
+  desc,
+  eq,
+  ingredients,
+  inventoryMovements,
+} from '@rms/db/drizzle';
 import { AuditService } from '../audit/audit.service.js';
 import { OutboxService } from '../events/outbox.service.js';
 import { notFound } from '../platform/problems.js';
@@ -16,8 +24,8 @@ interface InventoryLevel {
   is_low: boolean;
 }
 
-function qty(value: PrismaNs.Decimal): string {
-  return value.toFixed(3);
+function qty(value: Decimal | string | number): string {
+  return new Decimal(value).toFixed(3);
 }
 
 /** MGT-02: ingredient-level stock, adjustments, waste and the movement ledger. */
@@ -34,19 +42,30 @@ export class InventoryService {
     branchId: string,
     lowOnly: boolean,
   ): Promise<{ levels: InventoryLevel[] }> {
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const [ingredients, stock] = await Promise.all([
-        tx.ingredient.findMany({
-          where: { orgId, isActive: true },
-          orderBy: { name: 'asc' },
-        }),
-        tx.branchInventory.findMany({ where: { branchId } }),
-      ]);
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const ingredientRows = await tx
+        .select({
+          id: ingredients.id,
+          name: ingredients.name,
+          unit: ingredients.unit,
+        })
+        .from(ingredients)
+        .where(and(eq(ingredients.orgId, orgId), eq(ingredients.isActive, true)))
+        .orderBy(ingredients.name);
+      const stock = await tx
+        .select({
+          ingredientId: branchInventory.ingredientId,
+          qtyOnHand: branchInventory.qtyOnHand,
+          reorderLevel: branchInventory.reorderLevel,
+        })
+        .from(branchInventory)
+        .where(eq(branchInventory.branchId, branchId));
+
       const byIngredient = new Map(stock.map((row) => [row.ingredientId, row]));
-      const levels = ingredients.map((ingredient) => {
+      const levels = ingredientRows.map((ingredient) => {
         const row = byIngredient.get(ingredient.id);
-        const onHand = row?.qtyOnHand ?? new PrismaNs.Decimal(0);
-        const reorder = row?.reorderLevel ?? new PrismaNs.Decimal(0);
+        const onHand = new Decimal(row?.qtyOnHand ?? 0);
+        const reorder = new Decimal(row?.reorderLevel ?? 0);
         return {
           branch_id: branchId,
           ingredient_id: ingredient.id,
@@ -76,18 +95,27 @@ export class InventoryService {
       occurred_at: string;
     }>;
   }> {
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const rows = await tx.inventoryMovement.findMany({
-        where: { branchId },
-        orderBy: { occurredAt: 'desc' },
-        take: Math.min(Math.max(limit, 1), 200),
-        include: { ingredient: { select: { name: true } } },
-      });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const rows = await tx
+        .select({
+          id: inventoryMovements.id,
+          ingredientId: inventoryMovements.ingredientId,
+          name: ingredients.name,
+          delta: inventoryMovements.delta,
+          movementType: inventoryMovements.movementType,
+          reference: inventoryMovements.reference,
+          occurredAt: inventoryMovements.occurredAt,
+        })
+        .from(inventoryMovements)
+        .innerJoin(ingredients, eq(inventoryMovements.ingredientId, ingredients.id))
+        .where(eq(inventoryMovements.branchId, branchId))
+        .orderBy(desc(inventoryMovements.occurredAt))
+        .limit(Math.min(Math.max(limit, 1), 200));
       return {
         movements: rows.map((row) => ({
           id: row.id.toString(),
           ingredient_id: row.ingredientId,
-          name: row.ingredient.name,
+          name: row.name,
           delta: qty(row.delta),
           movement_type: row.movementType,
           reason:
@@ -108,7 +136,7 @@ export class InventoryService {
   }): Promise<InventoryLevel> {
     return this.applyDelta({
       ...input,
-      delta: new PrismaNs.Decimal(input.dto.delta),
+      delta: new Decimal(input.dto.delta),
       movementType: 'adjust',
       reason: input.dto.reason,
     });
@@ -122,7 +150,7 @@ export class InventoryService {
   }): Promise<InventoryLevel> {
     return this.applyDelta({
       ...input,
-      delta: new PrismaNs.Decimal(input.dto.qty).neg(),
+      delta: new Decimal(input.dto.qty).neg(),
       movementType: 'waste',
       reason: input.dto.reason,
     });
@@ -133,56 +161,69 @@ export class InventoryService {
     branchId: string;
     staffId: string;
     dto: { ingredient_id: string };
-    delta: PrismaNs.Decimal;
+    delta: Decimal;
     movementType: 'adjust' | 'waste';
     reason: string;
   }): Promise<InventoryLevel> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: [input.branchId] },
       async (tx) => {
-        const ingredient = await tx.ingredient.findFirst({
-          where: { id: input.dto.ingredient_id, orgId: input.orgId, isActive: true },
-        });
+        const [ingredient] = await tx
+          .select({
+            id: ingredients.id,
+            name: ingredients.name,
+            unit: ingredients.unit,
+          })
+          .from(ingredients)
+          .where(
+            and(
+              eq(ingredients.id, input.dto.ingredient_id),
+              eq(ingredients.orgId, input.orgId),
+              eq(ingredients.isActive, true),
+            ),
+          )
+          .limit(1);
         if (!ingredient) throw notFound('Ingredient not found');
 
-        const current = await tx.branchInventory.findUnique({
-          where: {
-            branchId_ingredientId: {
-              branchId: input.branchId,
-              ingredientId: ingredient.id,
-            },
-          },
-        });
-        const nextQty = (current?.qtyOnHand ?? new PrismaNs.Decimal(0)).add(input.delta);
+        const [current] = await tx
+          .select({
+            qtyOnHand: branchInventory.qtyOnHand,
+            reorderLevel: branchInventory.reorderLevel,
+          })
+          .from(branchInventory)
+          .where(
+            and(
+              eq(branchInventory.branchId, input.branchId),
+              eq(branchInventory.ingredientId, ingredient.id),
+            ),
+          )
+          .limit(1);
+        const nextQty = new Decimal(current?.qtyOnHand ?? 0).add(input.delta);
+        const reorder = new Decimal(current?.reorderLevel ?? 0);
 
-        await tx.branchInventory.upsert({
-          where: {
-            branchId_ingredientId: {
-              branchId: input.branchId,
-              ingredientId: ingredient.id,
-            },
-          },
-          create: {
+        await tx
+          .insert(branchInventory)
+          .values({
             branchId: input.branchId,
             ingredientId: ingredient.id,
-            qtyOnHand: nextQty,
-            reorderLevel: current?.reorderLevel ?? new PrismaNs.Decimal(0),
-          },
-          update: { qtyOnHand: nextQty },
+            qtyOnHand: qty(nextQty),
+            reorderLevel: qty(reorder),
+          })
+          .onConflictDoUpdate({
+            target: [branchInventory.branchId, branchInventory.ingredientId],
+            set: { qtyOnHand: qty(nextQty), updatedAt: new Date() },
+          });
+
+        await tx.insert(inventoryMovements).values({
+          branchId: input.branchId,
+          ingredientId: ingredient.id,
+          delta: qty(input.delta),
+          movementType: input.movementType === 'adjust' ? 'adjustment' : input.movementType,
+          reference: { reason: input.reason },
+          staffId: input.staffId,
         });
 
-        await tx.inventoryMovement.create({
-          data: {
-            branchId: input.branchId,
-            ingredientId: ingredient.id,
-            delta: input.delta,
-            movementType: input.movementType === 'adjust' ? 'adjustment' : input.movementType,
-            reference: { reason: input.reason },
-            staffId: input.staffId,
-          },
-        });
-
-        await this.outbox.append(tx, {
+        await this.outbox.appendDrizzle(tx, {
           aggregateType: 'ingredient',
           aggregateId: ingredient.id,
           eventType: 'inventory.adjusted',
@@ -195,9 +236,8 @@ export class InventoryService {
           },
         });
 
-        const reorder = current?.reorderLevel ?? new PrismaNs.Decimal(0);
         if (reorder.gt(0) && nextQty.lte(reorder)) {
-          await this.outbox.append(tx, {
+          await this.outbox.appendDrizzle(tx, {
             aggregateType: 'ingredient',
             aggregateId: ingredient.id,
             eventType: 'inventory.low_stock',
@@ -212,7 +252,7 @@ export class InventoryService {
           });
         }
 
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: input.orgId,
           branchId: input.branchId,
           actorId: input.staffId,
