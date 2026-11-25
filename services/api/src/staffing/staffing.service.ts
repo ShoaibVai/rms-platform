@@ -1,4 +1,21 @@
 import { Injectable } from '@nestjs/common';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gte,
+  inArray,
+  isNull,
+  lte,
+  roles,
+  schedules,
+  shifts,
+  staffBranchRoles,
+  staffUsers,
+  timeEntries,
+  tipPoolEntries,
+} from '@rms/db/drizzle';
 import { AuditService } from '../audit/audit.service.js';
 import { badRequest, notFound } from '../platform/problems.js';
 import { TenantService } from '../platform/tenant.service.js';
@@ -23,6 +40,16 @@ interface TimeclockRow {
   hours: number;
 }
 
+function dayKey(date?: string): string {
+  if (date) return date;
+  return new Date().toISOString().slice(0, 10);
+}
+
+/** `time` columns are exposed as 'HH:MM:SS'; the wire contract is 'HH:MM'. */
+function clockTime(value: string): string {
+  return value.slice(0, 5);
+}
+
 /** MGT-06/07: schedules, time clock and payroll preview (hours + tips). */
 @Injectable()
 export class StaffingService {
@@ -34,20 +61,33 @@ export class StaffingService {
   async staff(orgId: string): Promise<{
     staff: Array<{ id: string; full_name: string; roles: Array<{ id: string; key: string }> }>;
   }> {
-    return this.tenant.transactionFor({ orgId, branchIds: [] }, async (tx) => {
-      const rows = await tx.staffUser.findMany({
-        where: { orgId },
-        orderBy: { fullName: 'asc' },
-        include: { staffBranchRoles: { include: { role: { select: { id: true, key: true } } } } },
-      });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [] }, async (tx) => {
+      const rows = await tx
+        .select({ id: staffUsers.id, fullName: staffUsers.fullName })
+        .from(staffUsers)
+        .where(eq(staffUsers.orgId, orgId))
+        .orderBy(asc(staffUsers.fullName));
+
+      const ids = rows.map((row) => row.id);
+      const assignments = ids.length
+        ? await tx
+            .select({
+              staffId: staffBranchRoles.staffId,
+              roleId: roles.id,
+              roleKey: roles.key,
+            })
+            .from(staffBranchRoles)
+            .innerJoin(roles, eq(staffBranchRoles.roleId, roles.id))
+            .where(inArray(staffBranchRoles.staffId, ids))
+        : [];
+
       return {
         staff: rows.map((row) => ({
           id: row.id,
           full_name: row.fullName,
-          roles: row.staffBranchRoles.map((entry) => ({
-            id: entry.role.id,
-            key: entry.role.key,
-          })),
+          roles: assignments
+            .filter((entry) => entry.staffId === row.id)
+            .map((entry) => ({ id: entry.roleId, key: entry.roleKey })),
         })),
       };
     });
@@ -59,26 +99,42 @@ export class StaffingService {
     from?: string,
     to?: string,
   ): Promise<{ schedule: ScheduleRow[] }> {
-    const start = from ? new Date(`${from}T00:00:00.000Z`) : new Date();
-    const end = to ? new Date(`${to}T00:00:00.000Z`) : new Date(start);
-    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    const start = dayKey(from);
+    const end = to ?? start;
+    if (Number.isNaN(new Date(`${start}T00:00:00.000Z`).getTime())) {
       throw badRequest('Invalid schedule range');
     }
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const rows = await tx.schedule.findMany({
-        where: { branchId, workDate: { gte: start, lte: end } },
-        orderBy: [{ workDate: 'asc' }, { startAt: 'asc' }],
-        include: { staff: { select: { fullName: true } }, role: { select: { key: true } } },
-      });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const rows = await tx
+        .select({
+          id: schedules.id,
+          staffId: schedules.staffId,
+          staffName: staffUsers.fullName,
+          workDate: schedules.workDate,
+          startAt: schedules.startAt,
+          endAt: schedules.endAt,
+          roleKey: roles.key,
+        })
+        .from(schedules)
+        .innerJoin(staffUsers, eq(schedules.staffId, staffUsers.id))
+        .leftJoin(roles, eq(schedules.roleId, roles.id))
+        .where(
+          and(
+            eq(schedules.branchId, branchId),
+            gte(schedules.workDate, start),
+            lte(schedules.workDate, end),
+          ),
+        )
+        .orderBy(asc(schedules.workDate), asc(schedules.startAt));
       return {
         schedule: rows.map((row) => ({
           id: row.id,
           staff_id: row.staffId,
-          staff_name: row.staff.fullName,
-          work_date: row.workDate.toISOString().slice(0, 10),
-          start_at: row.startAt.toISOString().slice(11, 16),
-          end_at: row.endAt.toISOString().slice(11, 16),
-          role: row.role?.key ?? null,
+          staff_name: row.staffName,
+          work_date: row.workDate,
+          start_at: clockTime(row.startAt),
+          end_at: clockTime(row.endAt),
+          role: row.roleKey ?? null,
         })),
       };
     });
@@ -90,35 +146,43 @@ export class StaffingService {
     staffId: string;
     dto: PutScheduleDto;
   }): Promise<{ schedule: ScheduleRow[] }> {
-    const from = new Date(`${input.dto.from}T00:00:00.000Z`);
-    const to = new Date(`${input.dto.to}T00:00:00.000Z`);
-    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) {
+    const from = input.dto.from;
+    const to = input.dto.to;
+    if (
+      Number.isNaN(new Date(`${from}T00:00:00.000Z`).getTime()) ||
+      Number.isNaN(new Date(`${to}T00:00:00.000Z`).getTime())
+    ) {
       throw badRequest('Invalid schedule range');
     }
-    await this.tenant.transactionFor(
+    await this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: [input.branchId] },
       async (tx) => {
-        await tx.schedule.deleteMany({
-          where: { branchId: input.branchId, workDate: { gte: from, lte: to } },
-        });
+        await tx
+          .delete(schedules)
+          .where(
+            and(
+              eq(schedules.branchId, input.branchId),
+              gte(schedules.workDate, from),
+              lte(schedules.workDate, to),
+            ),
+          );
         for (const entry of input.dto.entries) {
-          const staff = await tx.staffUser.findFirst({
-            where: { id: entry.staff_id, orgId: input.orgId },
-            select: { id: true },
-          });
+          const [staff] = await tx
+            .select({ id: staffUsers.id })
+            .from(staffUsers)
+            .where(and(eq(staffUsers.id, entry.staff_id), eq(staffUsers.orgId, input.orgId)))
+            .limit(1);
           if (!staff) throw notFound('Staff member not found');
-          await tx.schedule.create({
-            data: {
-              branchId: input.branchId,
-              staffId: entry.staff_id,
-              workDate: new Date(`${entry.work_date}T00:00:00.000Z`),
-              startAt: new Date(`1970-01-01T${entry.start_at}:00.000Z`),
-              endAt: new Date(`1970-01-01T${entry.end_at}:00.000Z`),
-              roleId: entry.role_id ?? null,
-            },
+          await tx.insert(schedules).values({
+            branchId: input.branchId,
+            staffId: entry.staff_id,
+            workDate: entry.work_date,
+            startAt: `${entry.start_at}:00`,
+            endAt: `${entry.end_at}:00`,
+            roleId: entry.role_id ?? null,
           });
         }
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: input.orgId,
           branchId: input.branchId,
           actorId: input.staffId,
@@ -126,11 +190,11 @@ export class StaffingService {
           action: 'schedule.updated',
           entity: 'schedules',
           entityId: input.branchId,
-          after: { from: input.dto.from, to: input.dto.to, entries: input.dto.entries.length },
+          after: { from, to, entries: input.dto.entries.length },
         });
       },
     );
-    return this.schedule(input.orgId, input.branchId, input.dto.from, input.dto.to);
+    return this.schedule(input.orgId, input.branchId, from, to);
   }
 
   async timeclock(
@@ -138,21 +202,34 @@ export class StaffingService {
     branchId: string,
     date?: string,
   ): Promise<{ entries: TimeclockRow[] }> {
-    const start = date ? new Date(`${date}T00:00:00.000Z`) : new Date();
+    const start = new Date(`${dayKey(date)}T00:00:00.000Z`);
     start.setUTCHours(0, 0, 0, 0);
     const end = new Date(start);
     end.setUTCDate(end.getUTCDate() + 1);
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const rows = await tx.timeEntry.findMany({
-        where: { branchId, clockIn: { gte: start, lt: end } },
-        orderBy: { clockIn: 'asc' },
-        include: { staff: { select: { fullName: true } } },
-      });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const rows = await tx
+        .select({
+          id: timeEntries.id,
+          staffId: timeEntries.staffId,
+          staffName: staffUsers.fullName,
+          clockIn: timeEntries.clockIn,
+          clockOut: timeEntries.clockOut,
+        })
+        .from(timeEntries)
+        .innerJoin(staffUsers, eq(timeEntries.staffId, staffUsers.id))
+        .where(
+          and(
+            eq(timeEntries.branchId, branchId),
+            gte(timeEntries.clockIn, start),
+            lte(timeEntries.clockIn, end),
+          ),
+        )
+        .orderBy(asc(timeEntries.clockIn));
       return {
         entries: rows.map((row) => ({
           id: row.id,
           staff_id: row.staffId,
-          staff_name: row.staff.fullName,
+          staff_name: row.staffName,
           clock_in: row.clockIn.toISOString(),
           clock_out: row.clockOut?.toISOString() ?? null,
           hours: hoursBetween(row.clockIn, row.clockOut),
@@ -166,11 +243,19 @@ export class StaffingService {
     branchId: string,
     staffId: string,
   ): Promise<{ entry_id: string; clock_in: string } | null> {
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const open = await tx.timeEntry.findFirst({
-        where: { branchId, staffId, clockOut: null },
-        orderBy: { clockIn: 'desc' },
-      });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const [open] = await tx
+        .select({ id: timeEntries.id, clockIn: timeEntries.clockIn })
+        .from(timeEntries)
+        .where(
+          and(
+            eq(timeEntries.branchId, branchId),
+            eq(timeEntries.staffId, staffId),
+            isNull(timeEntries.clockOut),
+          ),
+        )
+        .orderBy(desc(timeEntries.clockIn))
+        .limit(1);
       return open ? { entry_id: open.id, clock_in: open.clockIn.toISOString() } : null;
     });
   }
@@ -181,13 +266,21 @@ export class StaffingService {
     staffId: string;
     action: 'in' | 'out';
   }): Promise<{ entry_id: string; clock_in: string; clock_out: string | null }> {
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: [input.branchId] },
       async (tx) => {
-        const open = await tx.timeEntry.findFirst({
-          where: { branchId: input.branchId, staffId: input.staffId, clockOut: null },
-          orderBy: { clockIn: 'desc' },
-        });
+        const [open] = await tx
+          .select({ id: timeEntries.id, clockIn: timeEntries.clockIn })
+          .from(timeEntries)
+          .where(
+            and(
+              eq(timeEntries.branchId, input.branchId),
+              eq(timeEntries.staffId, input.staffId),
+              isNull(timeEntries.clockOut),
+            ),
+          )
+          .orderBy(desc(timeEntries.clockIn))
+          .limit(1);
         if (input.action === 'in') {
           if (open) {
             return {
@@ -196,9 +289,15 @@ export class StaffingService {
               clock_out: null,
             };
           }
-          const created = await tx.timeEntry.create({
-            data: { branchId: input.branchId, staffId: input.staffId, clockIn: new Date() },
-          });
+          const [created] = await tx
+            .insert(timeEntries)
+            .values({
+              branchId: input.branchId,
+              staffId: input.staffId,
+              clockIn: new Date(),
+            })
+            .returning({ id: timeEntries.id, clockIn: timeEntries.clockIn });
+          if (!created) throw new Error('time entry insert returned no row');
           return {
             entry_id: created.id,
             clock_in: created.clockIn.toISOString(),
@@ -206,10 +305,16 @@ export class StaffingService {
           };
         }
         if (!open) throw badRequest('No open time entry');
-        const closed = await tx.timeEntry.update({
-          where: { id: open.id },
-          data: { clockOut: new Date() },
-        });
+        const [closed] = await tx
+          .update(timeEntries)
+          .set({ clockOut: new Date() })
+          .where(eq(timeEntries.id, open.id))
+          .returning({
+            id: timeEntries.id,
+            clockIn: timeEntries.clockIn,
+            clockOut: timeEntries.clockOut,
+          });
+        if (!closed) throw new Error('time entry update returned no row');
         return {
           entry_id: closed.id,
           clock_in: closed.clockIn.toISOString(),
@@ -239,22 +344,44 @@ export class StaffingService {
     if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
       throw badRequest('Invalid payroll range');
     }
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const [entries, tips] = await Promise.all([
-        tx.timeEntry.findMany({
-          where: { branchId, clockIn: { gte: start, lte: end } },
-          include: { staff: { select: { id: true, fullName: true } } },
-        }),
-        tx.tipPoolEntry.findMany({
-          where: { shift: { branchId, openedAt: { gte: start, lte: end } } },
-          include: { staff: { select: { id: true, fullName: true } } },
-        }),
-      ]);
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const entries = await tx
+        .select({
+          staffId: timeEntries.staffId,
+          staffName: staffUsers.fullName,
+          clockIn: timeEntries.clockIn,
+          clockOut: timeEntries.clockOut,
+        })
+        .from(timeEntries)
+        .innerJoin(staffUsers, eq(timeEntries.staffId, staffUsers.id))
+        .where(
+          and(
+            eq(timeEntries.branchId, branchId),
+            gte(timeEntries.clockIn, start),
+            lte(timeEntries.clockIn, end),
+          ),
+        );
+      const tips = await tx
+        .select({
+          staffId: tipPoolEntries.staffId,
+          staffName: staffUsers.fullName,
+          amount: tipPoolEntries.amount,
+        })
+        .from(tipPoolEntries)
+        .innerJoin(shifts, eq(tipPoolEntries.shiftId, shifts.id))
+        .innerJoin(staffUsers, eq(tipPoolEntries.staffId, staffUsers.id))
+        .where(
+          and(
+            eq(shifts.branchId, branchId),
+            gte(shifts.openedAt, start),
+            lte(shifts.openedAt, end),
+          ),
+        );
 
       const map = new Map<string, { name: string; hours: number; shifts: number; tips: number }>();
       for (const entry of entries) {
         const row = map.get(entry.staffId) ?? {
-          name: entry.staff.fullName,
+          name: entry.staffName,
           hours: 0,
           shifts: 0,
           tips: 0,
@@ -265,7 +392,7 @@ export class StaffingService {
       }
       for (const tip of tips) {
         const row = map.get(tip.staffId) ?? {
-          name: tip.staff.fullName,
+          name: tip.staffName,
           hours: 0,
           shifts: 0,
           tips: 0,
