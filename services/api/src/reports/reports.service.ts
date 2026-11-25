@@ -1,6 +1,19 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma as PrismaNs } from '@prisma/client';
-import { money } from '../platform/money.js';
+import {
+  and,
+  branchInventory,
+  Decimal,
+  eq,
+  gte,
+  inArray,
+  ingredients,
+  lt,
+  money,
+  ne,
+  orderItems,
+  orders,
+  voiceSessions,
+} from '@rms/db/drizzle';
 import { badRequest } from '../platform/problems.js';
 import { TenantService } from '../platform/tenant.service.js';
 
@@ -25,18 +38,23 @@ function dayBounds(date?: string): { start: Date; end: Date; day: Date } {
   return { start, end, day: start };
 }
 
+/** `business_date` is a DATE column exposed as a YYYY-MM-DD string. */
+function dayKey(day: Date): string {
+  return day.toISOString().slice(0, 10);
+}
+
 function row(
   key: string,
   label: string,
-  orders: number,
+  orderCount: number,
   covers: number,
-  revenue: PrismaNs.Decimal,
+  revenue: Decimal,
 ): SalesRow {
-  const avg = orders > 0 ? revenue.div(orders) : new PrismaNs.Decimal(0);
+  const avg = orderCount > 0 ? revenue.div(orderCount) : new Decimal(0);
   return {
     key,
     label,
-    orders,
+    orders: orderCount,
     covers,
     revenue: money(revenue),
     avg_ticket: money(avg),
@@ -58,41 +76,45 @@ export class ReportsService {
     totals: { orders: number; covers: number; revenue: string; avg_ticket: string };
   }> {
     const { day } = dayBounds(date);
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const orders = await tx.order.findMany({
-        where: { branchId, businessDate: day, status: 'closed' },
-        select: {
-          id: true,
-          total: true,
-          placedAt: true,
-          createdAt: true,
-          items: {
-            where: { status: { not: 'voided' } },
-            select: {
-              menuItemId: true,
-              nameSnapshot: true,
-              qty: true,
-              unitPriceSnapshot: true,
-              station: true,
-            },
-          },
-        },
-      });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const dayOrders = await tx
+        .select({
+          id: orders.id,
+          total: orders.total,
+          placedAt: orders.placedAt,
+          createdAt: orders.createdAt,
+        })
+        .from(orders)
+        .where(
+          and(
+            eq(orders.branchId, branchId),
+            eq(orders.businessDate, dayKey(day)),
+            eq(orders.status, 'closed'),
+          ),
+        );
+      const orderIds = dayOrders.map((order) => order.id);
+      const lines = orderIds.length
+        ? await tx
+            .select({
+              orderId: orderItems.orderId,
+              menuItemId: orderItems.menuItemId,
+              nameSnapshot: orderItems.nameSnapshot,
+              qty: orderItems.qty,
+              unitPriceSnapshot: orderItems.unitPriceSnapshot,
+              station: orderItems.station,
+            })
+            .from(orderItems)
+            .where(and(inArray(orderItems.orderId, orderIds), ne(orderItems.status, 'voided')))
+        : [];
 
-      const totalRevenue = orders.reduce(
-        (sum, order) => sum.add(order.total),
-        new PrismaNs.Decimal(0),
-      );
+      const totalRevenue = dayOrders.reduce((sum, order) => sum.add(order.total), new Decimal(0));
 
       if (by === 'hour') {
-        const buckets = new Map<string, { orders: number; revenue: PrismaNs.Decimal }>();
-        for (const order of orders) {
+        const buckets = new Map<string, { orders: number; revenue: Decimal }>();
+        for (const order of dayOrders) {
           const at = order.placedAt ?? order.createdAt;
           const hour = `${String(at.getHours()).padStart(2, '0')}:00`;
-          const bucket = buckets.get(hour) ?? {
-            orders: 0,
-            revenue: new PrismaNs.Decimal(0),
-          };
+          const bucket = buckets.get(hour) ?? { orders: 0, revenue: new Decimal(0) };
           bucket.orders += 1;
           bucket.revenue = bucket.revenue.add(order.total);
           buckets.set(hour, bucket);
@@ -102,34 +124,32 @@ export class ReportsService {
           .map(([hour, bucket]) => row(hour, hour, bucket.orders, bucket.orders, bucket.revenue));
         return {
           rows,
-          totals: this.totals(orders.length, orders.length, totalRevenue),
+          totals: this.totals(dayOrders.length, dayOrders.length, totalRevenue),
         };
       }
 
       const groups = new Map<
         string,
-        { label: string; orders: Set<string>; qty: number; revenue: PrismaNs.Decimal }
+        { label: string; orders: Set<string>; qty: number; revenue: Decimal }
       >();
-      for (const order of orders) {
-        for (const item of order.items) {
-          const key = by === 'item' ? item.menuItemId : item.station;
-          const label = by === 'item' ? item.nameSnapshot : item.station;
-          const group = groups.get(key) ?? {
-            label,
-            orders: new Set<string>(),
-            qty: 0,
-            revenue: new PrismaNs.Decimal(0),
-          };
-          group.orders.add(order.id);
-          group.qty += item.qty;
-          group.revenue = group.revenue.add(item.unitPriceSnapshot.mul(item.qty));
-          groups.set(key, group);
-        }
+      for (const line of lines) {
+        const key = by === 'item' ? line.menuItemId : line.station;
+        const label = by === 'item' ? line.nameSnapshot : line.station;
+        const group = groups.get(key) ?? {
+          label,
+          orders: new Set<string>(),
+          qty: 0,
+          revenue: new Decimal(0),
+        };
+        group.orders.add(line.orderId);
+        group.qty += line.qty;
+        group.revenue = group.revenue.add(new Decimal(line.unitPriceSnapshot).mul(line.qty));
+        groups.set(key, group);
       }
       const rows = [...groups.entries()]
         .map(([key, group]) => row(key, group.label, group.orders.size, group.qty, group.revenue))
         .sort((a, b) => Number(b.revenue) - Number(a.revenue));
-      return { rows, totals: this.totals(orders.length, orders.length, totalRevenue) };
+      return { rows, totals: this.totals(dayOrders.length, dayOrders.length, totalRevenue) };
     });
   }
 
@@ -146,11 +166,21 @@ export class ReportsService {
     avg_latency_ms: number;
   }> {
     const { start, end } = dayBounds(date);
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const sessions = await tx.voiceSession.findMany({
-        where: { branchId, startedAt: { gte: start, lt: end } },
-        select: { outcome: true, turnCount: true, totalLatencyMs: true },
-      });
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+      const sessions = await tx
+        .select({
+          outcome: voiceSessions.outcome,
+          turnCount: voiceSessions.turnCount,
+          totalLatencyMs: voiceSessions.totalLatencyMs,
+        })
+        .from(voiceSessions)
+        .where(
+          and(
+            eq(voiceSessions.branchId, branchId),
+            gte(voiceSessions.startedAt, start),
+            lt(voiceSessions.startedAt, end),
+          ),
+        );
       const converted = sessions.filter((session) => session.outcome === 'converted').length;
       const abandoned = sessions.filter(
         (session) => session.outcome === 'abandoned' || session.outcome === 'error',
@@ -182,51 +212,69 @@ export class ReportsService {
     }>;
   }> {
     const { day } = dayBounds(date);
-    return this.tenant.transactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
+    return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
       const weekAgo = new Date(day);
       weekAgo.setUTCDate(weekAgo.getUTCDate() - 7);
+      const todayKey = dayKey(day);
+      const weekAgoKey = dayKey(weekAgo);
 
-      const [today, week, stock, voice] = await Promise.all([
-        tx.order.findMany({
-          where: { branchId, businessDate: day, status: 'closed' },
-          select: { total: true, items: { select: { nameSnapshot: true, qty: true } } },
-        }),
-        tx.order.findMany({
-          where: {
-            branchId,
-            businessDate: { gte: weekAgo, lt: day },
-            status: 'closed',
-          },
-          select: { businessDate: true, total: true },
-        }),
-        tx.branchInventory.findMany({
-          where: { branchId },
-          include: { ingredient: { select: { name: true } } },
-        }),
-        tx.voiceSession.findMany({
-          where: { branchId, startedAt: { gte: day } },
-          select: { outcome: true },
-        }),
-      ]);
+      // One connection per transaction: run these sequentially (a pg client
+      // cannot execute two queries at once).
+      const today = await tx
+        .select({ id: orders.id, total: orders.total })
+        .from(orders)
+        .where(
+          and(
+            eq(orders.branchId, branchId),
+            eq(orders.businessDate, todayKey),
+            eq(orders.status, 'closed'),
+          ),
+        );
+      const week = await tx
+        .select({ businessDate: orders.businessDate, total: orders.total })
+        .from(orders)
+        .where(
+          and(
+            eq(orders.branchId, branchId),
+            gte(orders.businessDate, weekAgoKey),
+            lt(orders.businessDate, todayKey),
+            eq(orders.status, 'closed'),
+          ),
+        );
+      const stock = await tx
+        .select({
+          qtyOnHand: branchInventory.qtyOnHand,
+          reorderLevel: branchInventory.reorderLevel,
+          ingredientName: ingredients.name,
+        })
+        .from(branchInventory)
+        .innerJoin(ingredients, eq(branchInventory.ingredientId, ingredients.id))
+        .where(eq(branchInventory.branchId, branchId));
+      const voice = await tx
+        .select({ outcome: voiceSessions.outcome })
+        .from(voiceSessions)
+        .where(and(eq(voiceSessions.branchId, branchId), gte(voiceSessions.startedAt, day)));
 
-      const todayRevenue = today.reduce(
-        (sum, order) => sum.add(order.total),
-        new PrismaNs.Decimal(0),
-      );
-      const days = new Set(week.map((order) => order.businessDate.toISOString()));
-      const weekRevenue = week.reduce(
-        (sum, order) => sum.add(order.total),
-        new PrismaNs.Decimal(0),
-      );
-      const average = days.size > 0 ? weekRevenue.div(days.size) : new PrismaNs.Decimal(0);
+      const todayIds = today.map((order) => order.id);
+      const todayLines = todayIds.length
+        ? await tx
+            .select({ nameSnapshot: orderItems.nameSnapshot, qty: orderItems.qty })
+            .from(orderItems)
+            .where(inArray(orderItems.orderId, todayIds))
+        : [];
+
+      const todayRevenue = today.reduce((sum, order) => sum.add(order.total), new Decimal(0));
+      const days = new Set(week.map((order) => order.businessDate));
+      const weekRevenue = week.reduce((sum, order) => sum.add(order.total), new Decimal(0));
+      const average = days.size > 0 ? weekRevenue.div(days.size) : new Decimal(0);
       const lowStock = stock.filter(
-        (row) => row.reorderLevel.gt(0) && row.qtyOnHand.lte(row.reorderLevel),
+        (entry) =>
+          new Decimal(entry.reorderLevel).gt(0) &&
+          new Decimal(entry.qtyOnHand).lte(entry.reorderLevel),
       );
       const byItem = new Map<string, number>();
-      for (const order of today) {
-        for (const item of order.items) {
-          byItem.set(item.nameSnapshot, (byItem.get(item.nameSnapshot) ?? 0) + item.qty);
-        }
+      for (const line of todayLines) {
+        byItem.set(line.nameSnapshot, (byItem.get(line.nameSnapshot) ?? 0) + line.qty);
       }
       const top = [...byItem.entries()].sort((a, b) => b[1] - a[1])[0];
       const converted = voice.filter((session) => session.outcome === 'converted').length;
@@ -258,7 +306,7 @@ export class ReportsService {
             lowStock.length > 0
               ? `${lowStock.length} ingredients are at/below reorder level: ${lowStock
                   .slice(0, 5)
-                  .map((row) => row.ingredient.name)
+                  .map((entry) => entry.ingredientName)
                   .join(', ')}.`
               : 'No ingredient is below its reorder level.',
           severity: lowStock.length > 0 ? 'warn' : 'info',
@@ -286,15 +334,15 @@ export class ReportsService {
   }
 
   private totals(
-    orders: number,
+    orderCount: number,
     covers: number,
-    revenue: PrismaNs.Decimal,
+    revenue: Decimal,
   ): { orders: number; covers: number; revenue: string; avg_ticket: string } {
     return {
-      orders,
+      orders: orderCount,
       covers,
       revenue: money(revenue),
-      avg_ticket: money(orders > 0 ? revenue.div(orders) : new PrismaNs.Decimal(0)),
+      avg_ticket: money(orderCount > 0 ? revenue.div(orderCount) : new Decimal(0)),
     };
   }
 }

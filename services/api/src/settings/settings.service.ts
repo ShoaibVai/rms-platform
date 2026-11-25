@@ -244,32 +244,31 @@ export class SettingsService {
     greeting: string | null;
   }> {
     return this.tenant.drizzleTransactionFor({ orgId, branchIds: [branchId] }, async (tx) => {
-      const [rows, branchRows] = await Promise.all([
-        tx
-          .select({ key: orgSettings.key, value: orgSettings.value })
-          .from(orgSettings)
-          .where(
-            and(
-              eq(orgSettings.orgId, orgId),
-              inArray(orgSettings.key, [
-                'guest.wifi_ssid',
-                'guest.wifi_password',
-                'guest.rewards_note',
-                'guest.games',
-              ]),
-            ),
+      // Sequential: a pg client cannot run two queries concurrently.
+      const rows = await tx
+        .select({ key: orgSettings.key, value: orgSettings.value })
+        .from(orgSettings)
+        .where(
+          and(
+            eq(orgSettings.orgId, orgId),
+            inArray(orgSettings.key, [
+              'guest.wifi_ssid',
+              'guest.wifi_password',
+              'guest.rewards_note',
+              'guest.games',
+            ]),
           ),
-        tx
-          .select({
-            name: branches.name,
-            voicePersonaName: branches.voicePersonaName,
-            voicePersonaAvatarUrl: branches.voicePersonaAvatarUrl,
-            locale: branches.locale,
-          })
-          .from(branches)
-          .where(eq(branches.id, branchId))
-          .limit(1),
-      ]);
+        );
+      const branchRows = await tx
+        .select({
+          name: branches.name,
+          voicePersonaName: branches.voicePersonaName,
+          voicePersonaAvatarUrl: branches.voicePersonaAvatarUrl,
+          locale: branches.locale,
+        })
+        .from(branches)
+        .where(eq(branches.id, branchId))
+        .limit(1);
       const branch = branchRows[0];
       if (!branch) throw notFound('Branch not found');
 
