@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -388,6 +389,47 @@ describe.skipIf(!enabled)('Hono guest read slice', () => {
     });
     expect(suppliers.status).toBe(200);
 
+    // Ported procurement write path (Drizzle): supplier → PO → goods receipt.
+    const supplier = await api<{ id: string; name: string }>('/a/suppliers', {
+      method: 'POST',
+      token: managerToken,
+      body: { name: `Integration Supplier ${randomUUID().slice(0, 8)}` },
+    });
+    expect(supplier.status).toBe(201);
+
+    const purchaseOrder = await api<{ id: string; total: string; status: string }>(
+      `/a/branches/${branchId}/purchase-orders`,
+      {
+        method: 'POST',
+        token: managerToken,
+        body: {
+          supplier_id: supplier.body.id,
+          items: [{ ingredient_id: ingredientId, qty_ordered: '2.000', unit_cost: '10.0000' }],
+        },
+      },
+    );
+    expect(purchaseOrder.status).toBe(201);
+    expect(purchaseOrder.body).toMatchObject({ total: '20.00', status: 'sent' });
+
+    const received = await api<{ id: string; status: string }>(
+      `/a/branches/${branchId}/purchase-orders/${purchaseOrder.body.id}/receive`,
+      {
+        method: 'POST',
+        token: managerToken,
+        body: { items: [{ ingredient_id: ingredientId, qty_received: '2.000' }] },
+      },
+    );
+    expect(received.status).toBe(200);
+    expect(received.body).toMatchObject({ id: purchaseOrder.body.id, status: 'received' });
+
+    const purchaseOrders = await api<{
+      purchase_orders: Array<{ id: string; items: Array<{ qty_received: string }> }>;
+    }>(`/a/branches/${branchId}/purchase-orders`, { token: managerToken });
+    const listedPo = purchaseOrders.body.purchase_orders.find(
+      (po) => po.id === purchaseOrder.body.id,
+    );
+    expect(listedPo?.items[0]?.qty_received).toBe('2.000');
+
     const guests = await api<{ data: unknown[] }>('/a/guests?limit=5', {
       token: managerToken,
     });
@@ -414,6 +456,37 @@ describe.skipIf(!enabled)('Hono guest read slice', () => {
 
     const timeclock = await api<unknown>('/s/timeclock', { token: managerToken });
     expect(timeclock.status).toBe(200);
+
+    // Ported staffing write path (Drizzle): clock in → current → clock out.
+    const clockIn = await api<{ entry_id: string; clock_out: string | null }>('/s/timeclock', {
+      method: 'POST',
+      token: managerToken,
+      body: { action: 'in' },
+    });
+    expect(clockIn.status).toBe(200);
+    expect(clockIn.body.clock_out).toBeNull();
+
+    const currentEntry = await api<{ entry_id: string } | null>('/s/timeclock', {
+      token: managerToken,
+    });
+    expect(currentEntry.body?.entry_id).toBe(clockIn.body.entry_id);
+
+    const clockOut = await api<{ entry_id: string; clock_out: string | null }>('/s/timeclock', {
+      method: 'POST',
+      token: managerToken,
+      body: { action: 'out' },
+    });
+    expect(clockOut.status).toBe(200);
+    expect(clockOut.body.entry_id).toBe(clockIn.body.entry_id);
+    expect(clockOut.body.clock_out).toBeTruthy();
+
+    const today = new Date().toISOString().slice(0, 10);
+    const payroll = await api<{ rows: unknown[]; totals: { hours: number; tips: string } }>(
+      `/a/branches/${branchId}/payroll/preview?from=${today}&to=${today}`,
+      { token: admin.body.access_token },
+    );
+    expect(payroll.status).toBe(200);
+    expect(payroll.body.totals.hours).toBeGreaterThanOrEqual(0);
 
     const integrations = await api<unknown>(`/a/integrations?branch_id=${branchId}`, {
       token: managerToken,
