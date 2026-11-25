@@ -141,7 +141,7 @@ POST /s/orders
 | Recipes (MGT-03) | `PUT /a/recipes/{itemId}` → recalculated plate cost + margin in response (UI-34) |
 | Procurement (MGT-08) | `POST /a/pos`, `POST /a/pos/{id}/receive` (goods receipt → `purchase` movements) |
 | Reservations (MGT-05) | `GET/POST /a/reservations`, `PATCH /a/reservations/{id}` (status transitions) |
-| Staffing (MGT-06) | `PUT /a/schedules`, `GET /a/timeclock`, `POST /a/payroll/run` (owner; integration adapter) |
+| Staffing (MGT-06) | `PUT /a/schedules`, `GET /a/timeclock`, `POST /a/payroll/run` (owner; integration adapter), `POST /a/staff` (invite: email, name, branch ids + role; returns a one-time temporary password, stores only the argon2 hash; permission `rbac.manage`), `GET /a/staff` |
 | CRM & loyalty (MGT-11/12) | `GET /a/guests?segment=vip`, `GET /a/guests/{id}` (profile drawer payload, UI-37), `POST /a/loyalty/rules` |
 | Guest data rights (docs/security §5) | `POST /a/guests/{id}/export` → `guestDataExportSchema` (profile, orders + lines, reservations, loyalty ledger, voice transcripts), `POST /a/guests/{id}/delete` → `guestDeleteResponseSchema` (soft-delete + PII purge, anonymized order rows retained). Both audited; export `reports.view.branch`, delete `approvals.decide`. |
 | Reports (MGT-09/17/18) | `GET /a/reports/sales?by=item\|hour\|branch`, `GET /a/reports/pnl?date=`, `POST /a/reports/custom` (async → job id + download URL), `GET /a/reports/voice-funnel` (UI-36), `GET /a/reports/insights` (MGT-14) |

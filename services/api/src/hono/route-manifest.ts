@@ -300,6 +300,7 @@ export const HONO_ROUTE_POLICIES: readonly HonoRoutePolicy[] = [
     permission: 'approvals.decide',
   },
   { method: 'GET', path: '/a/staff', surface: 'admin', permission: 'reports.view.branch' },
+  { method: 'POST', path: '/a/staff', surface: 'admin', permission: 'rbac.manage' },
   {
     method: 'GET',
     path: '/a/branches/:id/schedule',

@@ -1,3 +1,5 @@
+import argon2 from 'argon2';
+import { randomBytes } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import {
   and,
@@ -16,8 +18,9 @@ import {
   timeEntries,
   tipPoolEntries,
 } from '@rms/db/drizzle';
+import type { StaffInviteResponse } from '@rms/shared-types';
 import { AuditService } from '../audit/audit.service.js';
-import { badRequest, notFound } from '../platform/problems.js';
+import { badRequest, conflict, forbidden, notFound } from '../platform/problems.js';
 import { TenantService } from '../platform/tenant.service.js';
 import type { PutScheduleDto } from './dto/staffing.dto.js';
 
@@ -57,6 +60,97 @@ export class StaffingService {
     private readonly tenant: TenantService,
     private readonly audit: AuditService,
   ) {}
+
+  async invite(input: {
+    orgId: string;
+    branchIds: string[];
+    actorId: string;
+    dto: {
+      email: string;
+      full_name: string;
+      phone?: string | null;
+      branch_ids: string[];
+      role_id: string;
+    };
+  }): Promise<StaffInviteResponse> {
+    const branchIds = [...new Set(input.dto.branch_ids)];
+    if (branchIds.some((branchId) => !input.branchIds.includes(branchId))) {
+      throw forbidden('Branch is outside your token scope');
+    }
+    const temporaryPassword = randomBytes(12).toString('base64url');
+    const passwordHash = await argon2.hash(temporaryPassword, { type: argon2.argon2id });
+
+    return this.tenant.drizzleTransactionFor({ orgId: input.orgId, branchIds }, async (tx) => {
+      const [role] = await tx
+        .select({ id: roles.id, key: roles.key })
+        .from(roles)
+        .where(and(eq(roles.id, input.dto.role_id), eq(roles.orgId, input.orgId)))
+        .limit(1);
+      if (!role) throw notFound('Role not found');
+
+      try {
+        const [created] = await tx
+          .insert(staffUsers)
+          .values({
+            orgId: input.orgId,
+            email: input.dto.email,
+            fullName: input.dto.full_name,
+            phone: input.dto.phone ?? null,
+            passwordHash,
+          })
+          .returning({
+            id: staffUsers.id,
+            email: staffUsers.email,
+            fullName: staffUsers.fullName,
+          });
+        if (!created) throw new Error('staff insert returned no row');
+
+        await tx
+          .insert(staffBranchRoles)
+          .values(
+            branchIds.map((branchId) => ({
+              staffId: created.id,
+              branchId,
+              roleId: role.id,
+            })),
+          )
+          .onConflictDoNothing();
+
+        await this.audit.recordDrizzle(tx, {
+          orgId: input.orgId,
+          actorId: input.actorId,
+          actorRole: 'admin',
+          action: 'staff.invited',
+          entity: 'staff_users',
+          entityId: created.id,
+          after: {
+            email: created.email,
+            branches: branchIds,
+            role: role.key,
+          },
+        });
+
+        return {
+          staff: {
+            id: created.id,
+            email: created.email,
+            full_name: created.fullName,
+            roles: [{ id: role.id, key: role.key }],
+          },
+          temporary_password: temporaryPassword,
+        };
+      } catch (error) {
+        if (isUniqueViolation(error)) {
+          throw conflict(
+            'staff-email-taken',
+            'Email already in use',
+            'That email already belongs to a staff member.',
+          );
+        }
+        throw error;
+      }
+    });
+  }
 
   async staff(orgId: string): Promise<{
     staff: Array<{ id: string; full_name: string; roles: Array<{ id: string; key: string }> }>;
@@ -424,4 +518,14 @@ export class StaffingService {
 function hoursBetween(from: Date, to: Date | null): number {
   if (!to) return 0;
   return Math.max(0, (to.getTime() - from.getTime()) / 3_600_000);
+}
+
+/** Postgres 23505 (wrapped by DrizzleQueryError) means the email is already taken. */
+function isUniqueViolation(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && typeof current === 'object' && current !== null; depth += 1) {
+    if ((current as { code?: unknown }).code === '23505') return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }

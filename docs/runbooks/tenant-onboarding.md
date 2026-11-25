@@ -49,9 +49,9 @@ Recipe/plate cost: `PUT /a/recipes/$ITEM` after ingredients exist
 - `GET /a/staff` lists current staff.
 - Role matrix: `GET /a/rbac/roles` then
   `PUT /a/rbac/roles/$ROLE/permissions`.
-- **Gap:** there is no staff-invite endpoint yet; staff rows are provisioned by
-  the seed or directly by an operator. Track this as a pilot blocker if the
-  branch needs non-seeded staff.
+- Invite: `POST /a/staff` `{email, full_name, branch_ids, role_id}` with
+  `rbac.manage`; the response carries a one-time `temporary_password` (only the
+  argon2 hash is stored). Have the staff member sign in and change it.
 
 ## 5. Printers
 

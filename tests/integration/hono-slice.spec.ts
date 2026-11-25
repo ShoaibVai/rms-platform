@@ -571,4 +571,61 @@ describe.skipIf(!enabled)('Hono guest read slice', () => {
     expect(await socketStaysConnected('/admin', { token: waiter.body.access_token })).toBe(false);
     expect(await socketStaysConnected('/admin', { token: manager.body.access_token })).toBe(true);
   });
+
+  it('invites staff with a one-time password and a branch role', async () => {
+    const admin = await api<{ access_token: string }>('/s/auth/login', {
+      method: 'POST',
+      body: { email: 'admin@demo.rms', password: 'demo1234!' },
+    });
+    const manager = await api<{ access_token: string }>('/s/auth/login', {
+      method: 'POST',
+      body: { email: 'manager@demo.rms', password: 'demo1234!' },
+    });
+    expect(admin.status).toBe(200);
+    expect(manager.status).toBe(200);
+
+    const matrix = await api<{ roles: Array<{ id: string; role: string }> }>('/a/rbac/roles', {
+      token: admin.body.access_token,
+    });
+    const waiterRole = matrix.body.roles.find((role) => role.role === 'waiter');
+    if (!waiterRole) throw new Error('waiter role missing');
+    const branchId = '00000000-0000-4000-8000-000000000011';
+    const body = {
+      email: `invited-${randomUUID()}@demo.rms`,
+      full_name: 'Invited Waiter',
+      branch_ids: [branchId],
+      role_id: waiterRole.id,
+    };
+
+    const forbidden = await api('/a/staff', {
+      method: 'POST',
+      token: manager.body.access_token,
+      body,
+    });
+    expect(forbidden.status).toBe(403);
+
+    const created = await api<{
+      staff: { id: string; email: string; roles: Array<{ key: string }> };
+      temporary_password: string;
+    }>('/a/staff', { method: 'POST', token: admin.body.access_token, body });
+    expect(created.status).toBe(201);
+    expect(created.body.staff.email).toBe(body.email);
+    expect(created.body.staff.roles[0]?.key).toBe('waiter');
+    expect(created.body.temporary_password.length).toBeGreaterThanOrEqual(12);
+
+    const login = await api<{ access_token: string }>('/s/auth/login', {
+      method: 'POST',
+      body: { email: body.email, password: created.body.temporary_password },
+    });
+    expect(login.status).toBe(200);
+    const me = await api<{ role_keys: string[] }>('/s/me', { token: login.body.access_token });
+    expect(me.body.role_keys).toContain('waiter');
+
+    const duplicate = await api('/a/staff', {
+      method: 'POST',
+      token: admin.body.access_token,
+      body,
+    });
+    expect(duplicate.status).toBe(409);
+  });
 });

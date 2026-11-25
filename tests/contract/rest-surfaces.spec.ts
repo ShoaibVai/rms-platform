@@ -13,6 +13,8 @@ import {
   paymentInitRequestSchema,
   printJobsResponseSchema,
   realtimeMessageSchema,
+  staffInviteRequestSchema,
+  staffInviteResponseSchema,
   stateResyncSchema,
   webhookAckSchema,
   type KpiTick,
@@ -145,6 +147,31 @@ describe('REST surface contracts', () => {
   it('parses webhook acknowledgements', () => {
     expect(webhookAckSchema.safeParse({ received: true, duplicate: false }).success).toBe(true);
     expect(webhookAckSchema.safeParse({ received: true }).success).toBe(false);
+  });
+
+  it('parses a staff invitation request and one-time response', () => {
+    const request = {
+      email: 'new.waiter@example.com',
+      full_name: 'New Waiter',
+      branch_ids: [BRANCH],
+      role_id: STAFF,
+    };
+    expect(staffInviteRequestSchema.safeParse(request).success).toBe(true);
+    expect(staffInviteRequestSchema.safeParse({ ...request, branch_ids: [] }).success).toBe(false);
+
+    const response = {
+      staff: {
+        id: STAFF,
+        email: request.email,
+        full_name: request.full_name,
+        roles: [{ id: STAFF, key: 'waiter' }],
+      },
+      temporary_password: 'one-time-password-123',
+    };
+    expect(staffInviteResponseSchema.safeParse(response).success).toBe(true);
+    expect(
+      staffInviteResponseSchema.safeParse({ ...response, temporary_password: 'short' }).success,
+    ).toBe(false);
   });
 
   it('parses the durable cart, print ledger and guest agent contracts', () => {

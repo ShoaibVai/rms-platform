@@ -333,6 +333,28 @@ export const updateReservationRequestSchema = z.object({
 export type UpdateReservationRequest = z.infer<typeof updateReservationRequestSchema>;
 
 // ---- Staffing (MGT-06, MGT-07, OPS-08) ------------------------------------
+/** Invitation: creates the staff user and branch/role bindings in one transaction. */
+export const staffInviteRequestSchema = z.object({
+  email: z.string().email().max(320),
+  full_name: z.string().min(1).max(160),
+  phone: z.string().max(40).nullable().optional(),
+  branch_ids: z.array(uuidSchema).min(1),
+  role_id: uuidSchema,
+});
+export type StaffInviteRequest = z.infer<typeof staffInviteRequestSchema>;
+
+export const staffInviteResponseSchema = z.object({
+  staff: z.object({
+    id: uuidSchema,
+    email: z.string().email(),
+    full_name: z.string(),
+    roles: z.array(z.object({ id: uuidSchema, key: z.string() })),
+  }),
+  /** One-time credential; only the argon2 hash is stored. */
+  temporary_password: z.string().min(12),
+});
+export type StaffInviteResponse = z.infer<typeof staffInviteResponseSchema>;
+
 export const scheduleEntrySchema = z.object({
   id: uuidSchema,
   branch_id: uuidSchema,

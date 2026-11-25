@@ -2,7 +2,11 @@ import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { LOCALES, PERMISSION_KEYS, PREP_STATIONS, TABLE_STATUSES } from '@rms/shared-types';
-import { guestAgentTurnRequestSchema, localeSchema } from '@rms/shared-types';
+import {
+  guestAgentTurnRequestSchema,
+  localeSchema,
+  staffInviteRequestSchema,
+} from '@rms/shared-types';
 import { sql } from '@rms/db/drizzle';
 import { currentRequestContext } from '../platform/request-context.js';
 import { apiMetrics } from '../platform/metrics.js';
@@ -1652,6 +1656,24 @@ export function createHonoApp(container: HonoContainer) {
         const actor = staffActor();
         return c.json(await container.staffing.staff(actor.orgId), 200);
       })
+      .post(
+        '/a/staff',
+        requirePermission(container, 'rbac.manage'),
+        json(staffInviteRequestSchema),
+        async (c) => {
+          const actor = staffActor();
+          const body = c.req.valid('json');
+          return c.json(
+            await container.staffing.invite({
+              orgId: actor.orgId,
+              branchIds: actor.branchIds,
+              actorId: actor.staffId,
+              dto: body,
+            }),
+            201,
+          );
+        },
+      )
       .get(
         '/a/branches/:id/schedule',
         requirePermission(container, 'reports.view.branch'),
