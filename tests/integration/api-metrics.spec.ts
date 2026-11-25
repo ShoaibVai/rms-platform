@@ -218,6 +218,12 @@ describe.skipIf(!DATABASE)('socket delivery metric', () => {
       body: { status: 'available' },
     });
 
+    // The emitter replays the stream on startup, so subscribe to every delivery
+    // and wait for the event that matches *this* order instead of the first
+    // `order.placed` (which may be a replayed historical ticket).
+    const delivered: RealtimeEnvelope[] = [];
+    socket.on('event', (message: RealtimeEnvelope) => delivered.push(message));
+
     const session = await api<{ session_token: string }>('/g/session', {
       method: 'POST',
       body: { qr_token: 'qr-branch-1-t09' },
@@ -240,7 +246,6 @@ describe.skipIf(!DATABASE)('socket delivery metric', () => {
       return pick.id;
     });
 
-    const placed = waitForEvent(socket, 'order.placed');
     const order = await api<{ order: { id: string } }>('/g/orders', {
       method: 'POST',
       token: guestToken,
@@ -249,9 +254,19 @@ describe.skipIf(!DATABASE)('socket delivery metric', () => {
     });
     expect(order.status).toBe(201);
 
-    const event = await placed;
-    expect(event.branch_id).toBe(BRANCH);
-    expect((event.payload as Record<string, unknown>).order_id).toBe(order.body.order.id);
+    const deadline = Date.now() + 15_000;
+    let event: RealtimeEnvelope | undefined;
+    while (Date.now() < deadline) {
+      event = delivered.find(
+        (candidate) =>
+          candidate.type === 'order.placed' &&
+          (candidate.payload as { order_id?: string }).order_id === order.body.order.id,
+      );
+      if (event) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(event, 'order.placed delivered for the test order').toBeTruthy();
+    expect(event?.branch_id).toBe(BRANCH);
 
     const scrape = await fetch(`${BASE}/metrics`);
     expect(scrape.status).toBe(200);
