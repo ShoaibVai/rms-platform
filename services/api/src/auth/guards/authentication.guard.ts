@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type { CanActivate, ExecutionContext } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import type { Request } from 'express';
+import { branches, eq, guestSessions, orders, restaurantTables } from '@rms/db/drizzle';
 import { AppConfig } from '../../config/app-config.service.js';
 import { setActor, setTenant } from '../../platform/request-context.js';
 import { forbidden, rateLimited, unauthorized } from '../../platform/problems.js';
@@ -100,22 +101,26 @@ export class AuthenticationGuard implements CanActivate {
     if (!limit.allowed) throw rateLimited(limit.retryAfterSeconds);
 
     const tenant = { orgId: claims.oid, branchIds: [claims.bid] };
-    const session = await this.tenant.transactionFor(tenant, (tx) =>
-      tx.guestSession.findUnique({
-        where: { id: claims.sid },
-        select: {
-          id: true,
-          branchId: true,
-          tableId: true,
-          token: true,
-          branch: { select: { isActive: true } },
-          table: { select: { status: true } },
-          orders: { select: { id: true }, take: 1 },
-        },
-      }),
+    const [session] = await this.tenant.drizzleTransactionFor(tenant, (tx) =>
+      tx
+        .select({
+          id: guestSessions.id,
+          branchId: guestSessions.branchId,
+          tableId: guestSessions.tableId,
+          token: guestSessions.token,
+          branchActive: branches.isActive,
+          tableStatus: restaurantTables.status,
+          orderId: orders.id,
+        })
+        .from(guestSessions)
+        .innerJoin(branches, eq(branches.id, guestSessions.branchId))
+        .leftJoin(restaurantTables, eq(restaurantTables.id, guestSessions.tableId))
+        .leftJoin(orders, eq(orders.guestSessionId, guestSessions.id))
+        .where(eq(guestSessions.id, claims.sid))
+        .limit(1),
     );
 
-    if (!session || session.branchId !== claims.bid || !session.branch.isActive) {
+    if (!session || session.branchId !== claims.bid || !session.branchActive) {
       throw unauthorized('Guest session is no longer valid');
     }
     if (session.token !== this.tokens.hashToken(token)) {
@@ -124,8 +129,8 @@ export class AuthenticationGuard implements CanActivate {
     // CUS-01: a session dies when the table *returns* to `available` after the visit.
     // A fresh QR scan is allowed while the table is still available (browsing before
     // the first order), which is why the order count participates in the rule.
-    const hadOrders = session.orders.length > 0;
-    if (hadOrders && session.table?.status === 'available') {
+    const hadOrders = session.orderId !== null;
+    if (hadOrders && session.tableStatus === 'available') {
       throw unauthorized('Guest session ended: table is available');
     }
     if (session.tableId !== claims.tid) {

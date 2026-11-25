@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { LOCALES, PERMISSION_KEYS, PREP_STATIONS, TABLE_STATUSES } from '@rms/shared-types';
+import { sql } from '@rms/db/drizzle';
 import { currentRequestContext } from '../platform/request-context.js';
 import { apiMetrics } from '../platform/metrics.js';
 import { badRequest, forbidden, rateLimited } from '../platform/problems.js';
@@ -340,7 +341,7 @@ export function createHonoApp(container: HonoContainer) {
   return new Hono()
     .use('*', requestContext())
     .get('/health', async (c) => {
-      await container.prisma.$queryRaw`SELECT 1`;
+      await container.db.execute(sql`select 1`);
       const redis = await container.redis.ping();
       return c.json({ status: 'ok', database: 'ok', redis: redis === 'PONG' ? 'ok' : 'down' }, 200);
     })

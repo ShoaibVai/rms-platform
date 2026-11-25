@@ -1,5 +1,6 @@
 import { WebSocketGateway } from '@nestjs/websockets';
 import type { Socket } from 'socket.io';
+import { and, eq, guestSessions, orders } from '@rms/db/drizzle';
 import { rooms } from '@rms/shared-types';
 import { TenantService } from '../platform/tenant.service.js';
 import { TokenService } from '../auth/token.service.js';
@@ -29,11 +30,16 @@ export class GuestGateway extends BaseRealtimeGateway {
     const claims = this.tokens.verifyGuestToken(token);
     const tenant = { orgId: claims.oid, branchIds: [claims.bid] };
 
-    const session = await this.tenant.transactionFor(tenant, (tx) =>
-      tx.guestSession.findUnique({
-        where: { id: claims.sid },
-        select: { id: true, token: true, branchId: true },
-      }),
+    const [session] = await this.tenant.drizzleTransactionFor(tenant, (tx) =>
+      tx
+        .select({
+          id: guestSessions.id,
+          token: guestSessions.token,
+          branchId: guestSessions.branchId,
+        })
+        .from(guestSessions)
+        .where(eq(guestSessions.id, claims.sid))
+        .limit(1),
     );
 
     if (
@@ -52,11 +58,12 @@ export class GuestGateway extends BaseRealtimeGateway {
     const auth = socket.handshake.auth as { order_id?: unknown };
     if (typeof auth.order_id === 'string') {
       const orderId = auth.order_id;
-      const order = await this.tenant.transactionFor(tenant, (tx) =>
-        tx.order.findFirst({
-          where: { id: orderId, guestSessionId: claims.sid },
-          select: { id: true },
-        }),
+      const [order] = await this.tenant.drizzleTransactionFor(tenant, (tx) =>
+        tx
+          .select({ id: orders.id })
+          .from(orders)
+          .where(and(eq(orders.id, orderId), eq(orders.guestSessionId, claims.sid)))
+          .limit(1),
       );
       if (order) await this.join(socket, rooms.guestOrder(order.id));
     }

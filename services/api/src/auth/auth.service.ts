@@ -1,5 +1,14 @@
 import { Injectable } from '@nestjs/common';
 import argon2 from 'argon2';
+import {
+  and,
+  eq,
+  isNull,
+  refreshTokens,
+  roles as rolesTable,
+  staffBranchRoles,
+  staffUsers,
+} from '@rms/db/drizzle';
 import type { PermissionKey, RoleKey } from '@rms/shared-types';
 import { unauthorized } from '../platform/problems.js';
 import { TenantService } from '../platform/tenant.service.js';
@@ -50,16 +59,15 @@ export class AuthService {
     }
 
     const refresh = await this.tokens.signRefreshToken(account.staff_id, account.org_id);
-    await this.tenant.transactionFor(
+    await this.tenant.drizzleTransactionFor(
       { orgId: account.org_id, branchIds: account.branch_ids },
-      (tx) =>
-        tx.refreshToken.create({
-          data: {
-            staffId: account.staff_id,
-            tokenHash: refresh.tokenHash,
-            expiresAt: refresh.expiresAt,
-          },
-        }),
+      async (tx) => {
+        await tx.insert(refreshTokens).values({
+          staffId: account.staff_id,
+          tokenHash: refresh.tokenHash,
+          expiresAt: refresh.expiresAt,
+        });
+      },
     );
 
     return this.issueSession({
@@ -77,34 +85,47 @@ export class AuthService {
     const tokenHash = this.tokens.hashToken(refreshToken);
     const tenant = { orgId: claims.org_id, branchIds: [] };
 
-    const state = await this.tenant.transactionFor(tenant, async (tx) => {
-      const row = await tx.refreshToken.findFirst({ where: { tokenHash } });
+    const state = await this.tenant.drizzleTransactionFor(tenant, async (tx) => {
+      const [row] = await tx
+        .select()
+        .from(refreshTokens)
+        .where(eq(refreshTokens.tokenHash, tokenHash))
+        .limit(1);
       if (!row || row.staffId !== claims.sub) return null;
-      const staff = await tx.staffUser.findUnique({
-        where: { id: claims.sub },
-        select: {
-          id: true,
-          orgId: true,
-          fullName: true,
-          isActive: true,
-          staffBranchRoles: { select: { branchId: true, role: { select: { key: true } } } },
-        },
-      });
-      return { row, staff };
+
+      const [staff] = await tx
+        .select({
+          id: staffUsers.id,
+          orgId: staffUsers.orgId,
+          fullName: staffUsers.fullName,
+          isActive: staffUsers.isActive,
+        })
+        .from(staffUsers)
+        .where(eq(staffUsers.id, claims.sub))
+        .limit(1);
+      if (!staff) return null;
+
+      const assignments = await tx
+        .select({ branchId: staffBranchRoles.branchId, roleKey: rolesTable.key })
+        .from(staffBranchRoles)
+        .innerJoin(rolesTable, eq(rolesTable.id, staffBranchRoles.roleId))
+        .where(eq(staffBranchRoles.staffId, claims.sub));
+
+      return { row, staff, assignments };
     });
 
-    if (!state || !state.staff || !state.staff.isActive) {
+    if (!state || !state.staff.isActive) {
       throw unauthorized('Invalid refresh token');
     }
 
     if (state.row.revokedAt) {
       // Reuse of a rotated token: revoke the whole family, then fail.
-      await this.tenant.transactionFor(tenant, (tx) =>
-        tx.refreshToken.updateMany({
-          where: { staffId: claims.sub, revokedAt: null },
-          data: { revokedAt: new Date() },
-        }),
-      );
+      await this.tenant.drizzleTransactionFor(tenant, async (tx) => {
+        await tx
+          .update(refreshTokens)
+          .set({ revokedAt: new Date() })
+          .where(and(eq(refreshTokens.staffId, claims.sub), isNull(refreshTokens.revokedAt)));
+      });
       throw unauthorized('Refresh token reuse detected; all sessions revoked');
     }
 
@@ -112,26 +133,23 @@ export class AuthService {
       throw unauthorized('Refresh token expired');
     }
 
-    const branchIds = [...new Set(state.staff.staffBranchRoles.map((row) => row.branchId))];
-    const roleKeys = [
-      ...new Set(state.staff.staffBranchRoles.map((row) => row.role.key as RoleKey)),
-    ];
+    const branchIds = [...new Set(state.assignments.map((row) => row.branchId))];
+    const roleKeys = [...new Set(state.assignments.map((row) => row.roleKey as RoleKey))];
     const next = await this.tokens.signRefreshToken(claims.sub, claims.org_id);
 
-    const rotated = await this.tenant.transactionFor(
+    const rotated = await this.tenant.drizzleTransactionFor(
       { orgId: claims.org_id, branchIds },
       async (tx) => {
-        const revoked = await tx.refreshToken.updateMany({
-          where: { tokenHash, revokedAt: null },
-          data: { revokedAt: new Date() },
-        });
-        if (revoked.count !== 1) return false;
-        await tx.refreshToken.create({
-          data: {
-            staffId: claims.sub,
-            tokenHash: next.tokenHash,
-            expiresAt: next.expiresAt,
-          },
+        const revoked = await tx
+          .update(refreshTokens)
+          .set({ revokedAt: new Date() })
+          .where(and(eq(refreshTokens.tokenHash, tokenHash), isNull(refreshTokens.revokedAt)))
+          .returning({ id: refreshTokens.id });
+        if (revoked.length !== 1) return false;
+        await tx.insert(refreshTokens).values({
+          staffId: claims.sub,
+          tokenHash: next.tokenHash,
+          expiresAt: next.expiresAt,
         });
         return true;
       },
@@ -154,12 +172,12 @@ export class AuthService {
     if (!claims) return;
 
     const tokenHash = this.tokens.hashToken(refreshToken);
-    await this.tenant.transactionFor({ orgId: claims.org_id, branchIds: [] }, (tx) =>
-      tx.refreshToken.updateMany({
-        where: { tokenHash, revokedAt: null },
-        data: { revokedAt: new Date() },
-      }),
-    );
+    await this.tenant.drizzleTransactionFor({ orgId: claims.org_id, branchIds: [] }, async (tx) => {
+      await tx
+        .update(refreshTokens)
+        .set({ revokedAt: new Date() })
+        .where(and(eq(refreshTokens.tokenHash, tokenHash), isNull(refreshTokens.revokedAt)));
+    });
   }
 
   /** Re-scoped token for admin branch switching — never a re-login (UI-35). */
@@ -174,11 +192,23 @@ export class AuthService {
       throw unauthorized('You are not assigned to this branch');
     }
 
-    const assigned = await this.tenant.transactionFor(
+    const assigned = await this.tenant.drizzleTransactionFor(
       { orgId, branchIds: [targetBranchId] },
-      (tx) => tx.staffBranchRole.count({ where: { staffId, branchId: targetBranchId } }),
+      async (tx) => {
+        const [row] = await tx
+          .select({ branchId: staffBranchRoles.branchId })
+          .from(staffBranchRoles)
+          .where(
+            and(
+              eq(staffBranchRoles.staffId, staffId),
+              eq(staffBranchRoles.branchId, targetBranchId),
+            ),
+          )
+          .limit(1);
+        return row !== undefined;
+      },
     );
-    if (assigned === 0) throw unauthorized('You are not assigned to this branch');
+    if (!assigned) throw unauthorized('You are not assigned to this branch');
 
     const signed = await this.tokens.signStaffAccessToken({
       sub: staffId,

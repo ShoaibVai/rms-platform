@@ -1,4 +1,5 @@
 import type { MiddlewareHandler } from 'hono';
+import { branches, eq, guestSessions, orders, restaurantTables } from '@rms/db/drizzle';
 import { ADMIN_ROLES, type PermissionKey } from '@rms/shared-types';
 import {
   currentRequestContext,
@@ -40,28 +41,32 @@ export function guestAuth(container: HonoContainer): MiddlewareHandler {
     if (!limit.allowed) throw rateLimited(limit.retryAfterSeconds);
 
     const tenant = { orgId: claims.oid, branchIds: [claims.bid] };
-    const session = await container.tenant.transactionFor(tenant, (tx) =>
-      tx.guestSession.findUnique({
-        where: { id: claims.sid },
-        select: {
-          id: true,
-          branchId: true,
-          tableId: true,
-          token: true,
-          branch: { select: { isActive: true } },
-          table: { select: { status: true } },
-          orders: { select: { id: true }, take: 1 },
-        },
-      }),
+    const [session] = await container.tenant.drizzleTransactionFor(tenant, (tx) =>
+      tx
+        .select({
+          id: guestSessions.id,
+          branchId: guestSessions.branchId,
+          tableId: guestSessions.tableId,
+          token: guestSessions.token,
+          branchActive: branches.isActive,
+          tableStatus: restaurantTables.status,
+          orderId: orders.id,
+        })
+        .from(guestSessions)
+        .innerJoin(branches, eq(branches.id, guestSessions.branchId))
+        .leftJoin(restaurantTables, eq(restaurantTables.id, guestSessions.tableId))
+        .leftJoin(orders, eq(orders.guestSessionId, guestSessions.id))
+        .where(eq(guestSessions.id, claims.sid))
+        .limit(1),
     );
 
-    if (!session || session.branchId !== claims.bid || !session.branch.isActive) {
+    if (!session || session.branchId !== claims.bid || !session.branchActive) {
       throw unauthorized('Guest session is no longer valid');
     }
     if (session.token !== container.tokens.hashToken(token)) {
       throw unauthorized('Guest session token does not match');
     }
-    if (session.orders.length > 0 && session.table?.status === 'available') {
+    if (session.orderId !== null && session.tableStatus === 'available') {
       throw unauthorized('Guest session ended: table is available');
     }
     if (session.tableId !== claims.tid) {
@@ -98,7 +103,7 @@ export function staffAuth(container: HonoContainer): MiddlewareHandler {
   };
 }
 
-/** RBAC at the route, before the Drizzle/Prisma query and RLS. */
+/** RBAC at the route, before the Drizzle query and RLS. */
 export function requirePermission(
   container: HonoContainer,
   permission: PermissionKey,

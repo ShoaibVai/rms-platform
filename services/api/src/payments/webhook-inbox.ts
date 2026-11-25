@@ -1,5 +1,5 @@
-import type { PrismaClient } from '@rms/db';
-import type { Prisma } from '@rms/db';
+import { and, eq, sql, webhookEvents } from '@rms/db/drizzle';
+import type { DatabaseClient } from '@rms/db/drizzle';
 
 /**
  * ADR-007 webhook inbox.
@@ -9,53 +9,53 @@ import type { Prisma } from '@rms/db';
  * claim it again; a `processed` row makes retries idempotent. This replaces the
  * old insert-and-forget marker, which turned a crashed handler into a permanent
  * duplicate and lost `payment.captured`.
+ *
+ * `webhook_events` is keyed by `(provider, event_id)` and has no tenant scope, so
+ * the inbox takes the plain Drizzle client rather than a tenant transaction.
  */
-type InboxClient = Pick<PrismaClient, 'webhookEvent'>;
-
 export async function claimWebhookEvent(
-  prisma: InboxClient,
+  db: DatabaseClient,
   provider: string,
   eventId: string,
   payload: unknown,
 ): Promise<'claimed' | 'processed'> {
-  try {
-    await prisma.webhookEvent.create({
-      data: {
-        provider,
-        eventId,
-        payload: payload as Prisma.InputJsonValue,
-        status: 'pending',
-        attempts: 1,
-      },
-    });
-    return 'claimed';
-  } catch (error) {
-    if ((error as { code?: unknown }).code !== 'P2002') throw error;
+  const inserted = await db
+    .insert(webhookEvents)
+    .values({ provider, eventId, payload, status: 'pending', attempts: 1 })
+    .onConflictDoNothing()
+    .returning({ provider: webhookEvents.provider });
+  if (inserted.length === 1) return 'claimed';
 
-    // Already seen: re-claim only if a previous attempt failed.
-    const retried = await prisma.webhookEvent.updateMany({
-      where: { provider, eventId, status: 'failed' },
-      data: { status: 'pending', attempts: { increment: 1 }, lastError: null },
-    });
-    return retried.count === 1 ? 'claimed' : 'processed';
-  }
+  // Already seen: re-claim only if a previous attempt failed.
+  const reclaimed = await db
+    .update(webhookEvents)
+    .set({ status: 'pending', attempts: sql`${webhookEvents.attempts} + 1`, lastError: null })
+    .where(
+      and(
+        eq(webhookEvents.provider, provider),
+        eq(webhookEvents.eventId, eventId),
+        eq(webhookEvents.status, 'failed'),
+      ),
+    )
+    .returning({ provider: webhookEvents.provider });
+  return reclaimed.length === 1 ? 'claimed' : 'processed';
 }
 
 export async function markWebhookEvent(
-  prisma: InboxClient,
+  db: DatabaseClient,
   provider: string,
   eventId: string,
   status: 'processed' | 'failed',
   lastError?: string,
 ): Promise<void> {
-  await prisma.webhookEvent.update({
-    where: { provider_eventId: { provider, eventId } },
-    data: {
+  await db
+    .update(webhookEvents)
+    .set({
       status,
       processedAt: status === 'processed' ? new Date() : null,
       lastError: lastError ?? null,
-    },
-  });
+    })
+    .where(and(eq(webhookEvents.provider, provider), eq(webhookEvents.eventId, eventId)));
 }
 
 export function webhookErrorMessage(error: unknown): string {

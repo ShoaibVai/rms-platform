@@ -1,9 +1,9 @@
 import { NestFactory } from '@nestjs/core';
 import type { INestApplicationContext } from '@nestjs/common';
-import type { PrismaClient } from '@prisma/client';
+import type { DatabaseClient } from '@rms/db/drizzle';
 import type { Redis } from 'ioredis';
 import { AppConfig } from '../config/app-config.service.js';
-import { PRISMA, REDIS } from '../config/tokens.js';
+import { DATABASE, REDIS } from '../config/tokens.js';
 import { AppLogger } from '../platform/logger.service.js';
 import { RateLimitService } from '../platform/rate-limit.service.js';
 import { TenantService } from '../platform/tenant.service.js';
@@ -35,7 +35,7 @@ import { AppModule } from '../app.module.js';
 export interface HonoContainer {
   app: INestApplicationContext;
   config: AppConfig;
-  prisma: PrismaClient;
+  db: DatabaseClient;
   redis: Redis;
   logger: AppLogger;
   tokens: TokenService;
@@ -89,12 +89,12 @@ export async function createHonoContainer(
     logger: false,
   });
   const config = app.get(AppConfig);
-  const prisma = app.get<PrismaClient>(PRISMA);
+  const db = app.get<DatabaseClient>(DATABASE);
   const redis = app.get<Redis>(REDIS);
   return {
     app,
     config,
-    prisma,
+    db,
     redis,
     logger: app.get(AppLogger),
     tokens: app.get(TokenService),

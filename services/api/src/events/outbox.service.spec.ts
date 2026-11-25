@@ -1,19 +1,25 @@
 import { describe, expect, it } from 'vitest';
-import type { Prisma } from '@prisma/client';
+import type { Transaction } from '@rms/db/drizzle';
 import { OutboxService, eventCursor } from './outbox.service.js';
 
 const BRANCH = '00000000-0000-4000-8000-000000000011';
 const ORDER = '00000000-0000-4000-8000-000000000901';
 
-function fakeTx(captured: Array<Record<string, unknown>>): Prisma.TransactionClient {
+/**
+ * Minimal Drizzle transaction double: `appendDrizzle` only uses
+ * `insert(table).values(row).returning({ id })`.
+ */
+function fakeTx(captured: Array<Record<string, unknown>>): Transaction {
   return {
-    outboxEvent: {
-      create: async (input: { data: Record<string, unknown> }) => {
-        captured.push(input.data);
-        return { id: 42n };
-      },
-    },
-  } as unknown as Prisma.TransactionClient;
+    insert: () => ({
+      values: (row: Record<string, unknown>) => ({
+        returning: async () => {
+          captured.push(row);
+          return [{ id: 42 }];
+        },
+      }),
+    }),
+  } as unknown as Transaction;
 }
 
 const VALID_PAYLOAD = {
@@ -41,7 +47,7 @@ describe('OutboxService payload validation (ADR-003)', () => {
     const captured: Array<Record<string, unknown>> = [];
     const service = new OutboxService();
 
-    const id = await service.append(fakeTx(captured), {
+    const id = await service.appendDrizzle(fakeTx(captured), {
       aggregateType: 'order',
       aggregateId: ORDER,
       eventType: 'order.placed',
@@ -59,7 +65,7 @@ describe('OutboxService payload validation (ADR-003)', () => {
     const service = new OutboxService();
 
     await expect(
-      service.append(fakeTx(captured), {
+      service.appendDrizzle(fakeTx(captured), {
         aggregateType: 'order',
         aggregateId: ORDER,
         eventType: 'order.placed',

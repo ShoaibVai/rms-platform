@@ -1,4 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { and, eq, inArray, rolePermissions, roles as rolesTable } from '@rms/db/drizzle';
 import { Redis } from 'ioredis';
 import type { PermissionKey, RoleKey } from '@rms/shared-types';
 import { REDIS } from '../config/tokens.js';
@@ -27,16 +28,15 @@ export class RolesService {
     const cached = await this.redis.get(cacheKey);
     if (cached) return new Set(JSON.parse(cached) as PermissionKey[]);
 
-    const roles = await this.tenant.transactionFor({ orgId, branchIds: [] }, (tx) =>
-      tx.role.findMany({
-        where: { orgId, key: { in: [...roleKeys] } },
-        select: { rolePermissions: { select: { permissionId: true } } },
-      }),
+    const rows = await this.tenant.drizzleTransactionFor({ orgId, branchIds: [] }, (tx) =>
+      tx
+        .select({ permissionId: rolePermissions.permissionId })
+        .from(rolesTable)
+        .innerJoin(rolePermissions, eq(rolePermissions.roleId, rolesTable.id))
+        .where(and(eq(rolesTable.orgId, orgId), inArray(rolesTable.key, [...roleKeys]))),
     );
 
-    const permissions = [
-      ...new Set(roles.flatMap((role) => role.rolePermissions.map((rp) => rp.permissionId))),
-    ] as PermissionKey[];
+    const permissions = [...new Set(rows.map((row) => row.permissionId))] as PermissionKey[];
 
     await this.redis.set(cacheKey, JSON.stringify(permissions), 'EX', CACHE_TTL_SECONDS);
     return new Set(permissions);

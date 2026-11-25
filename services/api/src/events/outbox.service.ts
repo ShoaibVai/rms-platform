@@ -1,5 +1,4 @@
 import { Injectable } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
 import type { EventType } from '@rms/shared-types';
 import { eventPayloadSchemas } from '@rms/shared-types';
 import { outboxEvents } from '@rms/db/drizzle';
@@ -20,30 +19,12 @@ export interface OutboxInput<K extends EventType = EventType> {
  * Must be called with the **same transaction client** as the domain write, so the
  * event and the state change commit atomically. Payloads are zod-validated first:
  * a malformed event is rejected here rather than poisoning every consumer.
+ *
+ * ADR-011: there is one transaction surface — the Drizzle `Transaction` that
+ * `TenantService.drizzleTransactionFor` provides.
  */
 @Injectable()
 export class OutboxService {
-  async append(tx: Prisma.TransactionClient, input: OutboxInput): Promise<bigint> {
-    const parsed = this.validate(input);
-
-    const row = await tx.outboxEvent.create({
-      data: {
-        branchId: input.branchId,
-        aggregateType: input.aggregateType,
-        aggregateId: input.aggregateId,
-        eventType: input.eventType,
-        payload: parsed as Prisma.InputJsonValue,
-      },
-      select: { id: true },
-    });
-
-    return row.id;
-  }
-
-  /**
-   * Drizzle transaction variant (ADR-011): same validation and atomicity, so a
-   * ported module never needs the Prisma client just to emit an event.
-   */
   async appendDrizzle(tx: Transaction, input: OutboxInput): Promise<bigint> {
     const parsed = this.validate(input);
     const [row] = await tx

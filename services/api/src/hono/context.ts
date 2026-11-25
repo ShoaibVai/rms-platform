@@ -3,8 +3,8 @@ import { newRequestContext, runWithRequestContext } from '../platform/request-co
 
 /**
  * Hono request context middleware. The existing ALS context is reused so the
- * Prisma-backed services and the audit/outbox layer keep working unchanged
- * during the framework migration.
+ * Drizzle-backed services and the audit/outbox layer see the same verified
+ * tenant/actor for both the Hono and the legacy Nest routes.
  */
 export function requestContext(): MiddlewareHandler {
   return async (c, next) => {

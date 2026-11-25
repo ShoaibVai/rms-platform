@@ -1,7 +1,6 @@
 /** DI tokens shared across modules (avoids stringly-typed injection). */
 export const APP_CONFIG = Symbol('APP_CONFIG');
-export const PRISMA = Symbol('PRISMA');
-/** Drizzle client (`@rms/db/drizzle`); Prisma stays until the last module is ported. */
+/** Drizzle client (`@rms/db/drizzle`), the only database surface in the API. */
 export const DATABASE = Symbol('DATABASE');
 export const REDIS = Symbol('REDIS');
 export const REDIS_PUBLISHER = Symbol('REDIS_PUBLISHER');

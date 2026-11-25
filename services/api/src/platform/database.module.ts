@@ -1,25 +1,14 @@
 import { Global, Inject, Injectable, Module } from '@nestjs/common';
 import type { OnApplicationShutdown } from '@nestjs/common';
-import type { PrismaClient } from '@prisma/client';
-import { createPrismaClient } from '@rms/db';
 import { createDatabase } from '@rms/db/drizzle';
 import type { DatabaseClient } from '@rms/db/drizzle';
-import { DATABASE, PRISMA } from '../config/tokens.js';
+import { DATABASE } from '../config/tokens.js';
 
 /**
- * Two clients during the ADR-011 cutover: Prisma for the modules that are still
- * being ported, Drizzle (`rms_app`, RLS via `withTenant`) for the ported ones.
- * The Prisma provider disappears when the last module lands.
+ * The API owns exactly one database client: Drizzle over `rms_app` with RLS via
+ * `withTenant` (ADR-004, ADR-011). The Prisma provider was removed with the last
+ * ported module.
  */
-@Injectable()
-class PrismaLifecycle implements OnApplicationShutdown {
-  constructor(@Inject(PRISMA) private readonly prisma: PrismaClient) {}
-
-  async onApplicationShutdown(): Promise<void> {
-    await this.prisma.$disconnect();
-  }
-}
-
 @Injectable()
 class DrizzleLifecycle implements OnApplicationShutdown {
   constructor(@Inject(DATABASE) private readonly db: DatabaseClient) {}
@@ -32,14 +21,12 @@ class DrizzleLifecycle implements OnApplicationShutdown {
 @Global()
 @Module({
   providers: [
-    { provide: PRISMA, useFactory: createPrismaClient },
     {
       provide: DATABASE,
       useFactory: () => createDatabase({ applicationName: 'rms-api' }),
     },
-    PrismaLifecycle,
     DrizzleLifecycle,
   ],
-  exports: [PRISMA, DATABASE],
+  exports: [DATABASE],
 })
 export class DatabaseModule {}

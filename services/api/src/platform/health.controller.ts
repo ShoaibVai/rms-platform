@@ -1,8 +1,9 @@
 import { Controller, Get, Inject } from '@nestjs/common';
-import type { PrismaClient } from '@prisma/client';
+import { sql } from '@rms/db/drizzle';
+import type { DatabaseClient } from '@rms/db/drizzle';
 import { Redis } from 'ioredis';
 import { Public } from '../auth/decorators/public.decorator.js';
-import { PRISMA, REDIS } from '../config/tokens.js';
+import { DATABASE, REDIS } from '../config/tokens.js';
 
 interface HealthResponse {
   status: 'ok' | 'degraded';
@@ -14,7 +15,7 @@ interface HealthResponse {
 @Controller('health')
 export class HealthController {
   constructor(
-    @Inject(PRISMA) private readonly prisma: PrismaClient,
+    @Inject(DATABASE) private readonly db: DatabaseClient,
     @Inject(REDIS) private readonly redis: Redis,
   ) {}
 
@@ -31,7 +32,7 @@ export class HealthController {
 
   private async checkDatabase(): Promise<string> {
     try {
-      await this.prisma.$queryRaw`SELECT 1`;
+      await this.db.execute(sql`select 1`);
       return 'up';
     } catch {
       return 'down';

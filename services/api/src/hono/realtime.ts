@@ -2,6 +2,7 @@ import type { Server as HttpServer } from 'node:http';
 import { Server } from 'socket.io';
 import type { Namespace, Socket } from 'socket.io';
 import { createAdapter } from '@socket.io/redis-adapter';
+import { and, eq, guestSessions, orders } from '@rms/db/drizzle';
 import { rooms } from '@rms/shared-types';
 import type { HonoContainer } from './container.js';
 
@@ -59,11 +60,16 @@ export function attachRealtime(container: HonoContainer, httpServer: HttpServer)
     const claims = container.tokens.verifyGuestToken(token);
     const tenant = { orgId: claims.oid, branchIds: [claims.bid] };
 
-    const session = await container.tenant.transactionFor(tenant, (tx) =>
-      tx.guestSession.findUnique({
-        where: { id: claims.sid },
-        select: { id: true, token: true, branchId: true },
-      }),
+    const [session] = await container.tenant.drizzleTransactionFor(tenant, (tx) =>
+      tx
+        .select({
+          id: guestSessions.id,
+          token: guestSessions.token,
+          branchId: guestSessions.branchId,
+        })
+        .from(guestSessions)
+        .where(eq(guestSessions.id, claims.sid))
+        .limit(1),
     );
 
     if (
@@ -82,11 +88,12 @@ export function attachRealtime(container: HonoContainer, httpServer: HttpServer)
     const auth = socket.handshake.auth as { order_id?: unknown };
     if (typeof auth.order_id === 'string') {
       const orderId = auth.order_id;
-      const order = await container.tenant.transactionFor(tenant, (tx) =>
-        tx.order.findFirst({
-          where: { id: orderId, guestSessionId: claims.sid },
-          select: { id: true },
-        }),
+      const [order] = await container.tenant.drizzleTransactionFor(tenant, (tx) =>
+        tx
+          .select({ id: orders.id })
+          .from(orders)
+          .where(and(eq(orders.id, orderId), eq(orders.guestSessionId, claims.sid)))
+          .limit(1),
       );
       if (order) await socket.join(rooms.guestOrder(order.id));
     }

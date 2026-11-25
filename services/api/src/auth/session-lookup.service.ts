@@ -1,8 +1,9 @@
 import { Inject, Injectable } from '@nestjs/common';
-import type { PrismaClient } from '@prisma/client';
+import { sql } from '@rms/db/drizzle';
+import type { DatabaseClient } from '@rms/db/drizzle';
 import { z } from 'zod';
 import { PERMISSION_KEYS, ROLES } from '@rms/shared-types';
-import { PRISMA } from '../config/tokens.js';
+import { DATABASE } from '../config/tokens.js';
 import type { AuthLookup, GuestSessionLookup } from './auth.types.js';
 
 const guestLookupSchema = z.object({
@@ -39,22 +40,22 @@ const authLookupSchema = z.object({
  */
 @Injectable()
 export class SessionLookupService {
-  constructor(@Inject(PRISMA) private readonly prisma: PrismaClient) {}
+  constructor(@Inject(DATABASE) private readonly db: DatabaseClient) {}
 
   async guestByQrToken(qrToken: string): Promise<GuestSessionLookup | null> {
-    const rows = await this.prisma.$queryRaw<Array<{ lookup: unknown }>>`
-      SELECT rms_guest_session_lookup(${qrToken}) AS lookup
-    `;
-    const raw = rows[0]?.lookup;
+    const result = await this.db.execute<{ lookup: unknown }>(
+      sql`SELECT rms_guest_session_lookup(${qrToken}) AS lookup`,
+    );
+    const raw = result.rows[0]?.lookup;
     if (raw === null || raw === undefined) return null;
     return guestLookupSchema.parse(raw);
   }
 
   async staffByEmail(email: string): Promise<AuthLookup | null> {
-    const rows = await this.prisma.$queryRaw<Array<{ lookup: unknown }>>`
-      SELECT rms_auth_lookup(${email}::citext) AS lookup
-    `;
-    const raw = rows[0]?.lookup;
+    const result = await this.db.execute<{ lookup: unknown }>(
+      sql`SELECT rms_auth_lookup(${email}::citext) AS lookup`,
+    );
+    const raw = result.rows[0]?.lookup;
     if (raw === null || raw === undefined) return null;
     return authLookupSchema.parse(raw);
   }

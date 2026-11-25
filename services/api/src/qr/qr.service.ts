@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { guestSessions } from '@rms/db/drizzle';
 import { localeSchema } from '@rms/shared-types';
 import type { GuestSessionResponse } from '@rms/shared-types';
 import { notFound } from '../platform/problems.js';
@@ -38,18 +39,15 @@ export class QrService {
       tableId: found.table_id,
     });
 
-    await this.tenant.transactionFor(tenant, (tx) =>
-      tx.guestSession.create({
-        data: {
-          id: sessionId,
-          branchId: found.branch_id,
-          tableId: found.table_id,
-          token: this.tokens.hashToken(sessionToken),
-          locale: found.locale,
-        },
-        select: { id: true },
-      }),
-    );
+    await this.tenant.drizzleTransactionFor(tenant, async (tx) => {
+      await tx.insert(guestSessions).values({
+        id: sessionId,
+        branchId: found.branch_id,
+        tableId: found.table_id,
+        token: this.tokens.hashToken(sessionToken),
+        locale: found.locale,
+      });
+    });
 
     const locale = localeSchema.safeParse(found.locale).success
       ? (found.locale as GuestSessionResponse['locale'])

@@ -1,6 +1,4 @@
 import { Inject, Injectable } from '@nestjs/common';
-import type { PrismaClient } from '@prisma/client';
-import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import {
   VOICE_DEFAULT_RETENTION_DAYS,
@@ -19,9 +17,26 @@ import type {
   VoiceSessionEndResponse,
   VoiceTurnResponse,
 } from '@rms/shared-types';
+import {
+  Decimal,
+  and,
+  branches,
+  desc,
+  eq,
+  gt,
+  guestSessions,
+  humanHelpRequests,
+  isNull,
+  orders,
+  restaurantTables,
+  sql,
+  voiceSessions,
+  voiceTurns,
+} from '@rms/db/drizzle';
+import type { DatabaseClient, Transaction } from '@rms/db/drizzle';
 import { AuditService } from '../audit/audit.service.js';
 import { TokenService } from '../auth/token.service.js';
-import { PRISMA } from '../config/tokens.js';
+import { DATABASE } from '../config/tokens.js';
 import { OutboxService } from '../events/outbox.service.js';
 import { MenuService } from '../menu/menu.service.js';
 import { badRequest, forbidden, notFound, unauthorized } from '../platform/problems.js';
@@ -65,6 +80,8 @@ export interface VoiceSessionScope {
   turnCount: number;
 }
 
+type VoiceSessionRow = typeof voiceSessions.$inferSelect;
+
 function parseOrBadRequest<T>(schema: z.ZodType<T>, value: unknown, label: string): T {
   const parsed = schema.safeParse(value);
   if (!parsed.success) {
@@ -81,7 +98,7 @@ function parseOrBadRequest<T>(schema: z.ZodType<T>, value: unknown, label: strin
 @Injectable()
 export class VoiceService {
   constructor(
-    @Inject(PRISMA) private readonly prisma: PrismaClient,
+    @Inject(DATABASE) private readonly db: DatabaseClient,
     private readonly tokens: TokenService,
     private readonly tenant: TenantService,
     private readonly menu: MenuService,
@@ -103,16 +120,33 @@ export class VoiceService {
     const claims = this.tokens.verifyGuestToken(body.guest_token);
     const tenant = { orgId: claims.oid, branchIds: [claims.bid] };
 
-    return this.tenant.transactionFor(tenant, async (tx) => {
-      const session = await tx.guestSession.findUnique({
-        where: { id: claims.sid },
-        include: {
-          branch: true,
-          table: { select: { status: true } },
-          orders: { select: { id: true }, take: 1 },
-        },
-      });
-      if (!session || session.branchId !== claims.bid || !session.branch.isActive) {
+    return this.tenant.drizzleTransactionFor(tenant, async (tx) => {
+      // One join instead of three nested Prisma relations; `orders` is a left join so
+      // the existence check below stays a single round trip.
+      const [session] = await tx
+        .select({
+          id: guestSessions.id,
+          branchId: guestSessions.branchId,
+          tableId: guestSessions.tableId,
+          token: guestSessions.token,
+          locale: guestSessions.locale,
+          branchName: branches.name,
+          branchIsActive: branches.isActive,
+          branchVoiceConfig: branches.voiceConfig,
+          branchVoicePersonaName: branches.voicePersonaName,
+          branchVoicePersonaAvatarUrl: branches.voicePersonaAvatarUrl,
+          branchMenuVersion: branches.menuVersion,
+          tableStatus: restaurantTables.status,
+          orderId: orders.id,
+        })
+        .from(guestSessions)
+        .innerJoin(branches, eq(branches.id, guestSessions.branchId))
+        .leftJoin(restaurantTables, eq(restaurantTables.id, guestSessions.tableId))
+        .leftJoin(orders, eq(orders.guestSessionId, guestSessions.id))
+        .where(eq(guestSessions.id, claims.sid))
+        .limit(1);
+
+      if (!session || session.branchId !== claims.bid || !session.branchIsActive) {
         throw unauthorized('Guest session is no longer valid');
       }
       if (session.token !== this.tokens.hashToken(body.guest_token)) {
@@ -121,51 +155,68 @@ export class VoiceService {
       if (session.tableId !== claims.tid) {
         throw forbidden('Guest session table scope mismatch');
       }
-      if (session.orders.length > 0 && session.table?.status === 'available') {
+      if (session.orderId !== null && session.tableStatus === 'available') {
         throw unauthorized('Guest session ended: table is available');
       }
 
       const locale = body.locale ?? session.locale;
       const parsedLocale = localeSchema.safeParse(locale);
       if (!parsedLocale.success) throw badRequest('Unsupported voice locale');
-      const config = voiceConfigSchema.safeParse(session.branch.voiceConfig);
+      const config = voiceConfigSchema.safeParse(session.branchVoiceConfig);
       const voiceConfig = config.success ? config.data : {};
       const greeting = this.greetingFor(voiceConfig, parsedLocale.data);
-      const persona = this.personaFor(session.branch, voiceConfig);
+      const persona = this.personaFor(
+        {
+          voicePersonaName: session.branchVoicePersonaName,
+          voicePersonaAvatarUrl: session.branchVoicePersonaAvatarUrl,
+        },
+        voiceConfig,
+      );
       const providers = voiceConfig.providers ?? {};
       const retentionDays = voiceConfig.retention_days ?? VOICE_DEFAULT_RETENTION_DAYS;
 
-      const open = await tx.voiceSession.findFirst({
-        where: {
-          guestSessionId: session.id,
-          branchId: claims.bid,
-          endedAt: null,
-          startedAt: { gt: new Date(Date.now() - VOICE_SESSION_TTL_SECONDS * 1_000) },
-        },
-        orderBy: { startedAt: 'desc' },
-      });
+      const openSince = new Date(Date.now() - VOICE_SESSION_TTL_SECONDS * 1_000);
+      const [open] = await tx
+        .select()
+        .from(voiceSessions)
+        .where(
+          and(
+            eq(voiceSessions.guestSessionId, session.id),
+            eq(voiceSessions.branchId, claims.bid),
+            isNull(voiceSessions.endedAt),
+            gt(voiceSessions.startedAt, openSince),
+          ),
+        )
+        .orderBy(desc(voiceSessions.startedAt))
+        .limit(1);
 
-      const voiceSession =
-        open ??
-        (await tx.voiceSession.create({
-          data: {
+      let voiceSession: VoiceSessionRow;
+      if (open) {
+        voiceSession = open;
+      } else {
+        const [created] = await tx
+          .insert(voiceSessions)
+          .values({
             branchId: claims.bid,
             tableId: session.tableId,
             guestSessionId: session.id,
             locale: parsedLocale.data,
             consentRecording: false,
-          },
-        }));
+          })
+          .returning();
+        if (!created) throw new Error('voice session insert returned no row');
+        voiceSession = created;
+      }
 
       if (open && open.locale !== parsedLocale.data) {
-        await tx.voiceSession.update({
-          where: { id: open.id },
-          data: { locale: parsedLocale.data },
-        });
+        await tx
+          .update(voiceSessions)
+          .set({ locale: parsedLocale.data })
+          .where(eq(voiceSessions.id, open.id));
       }
 
       if (!open) {
-        await this.audit.record(tx, {
+        await this.audit.recordDrizzle(tx, {
           orgId: claims.oid,
           branchId: claims.bid,
           actorRole: 'service',
@@ -173,7 +224,7 @@ export class VoiceService {
           entity: 'voice_session',
           entityId: voiceSession.id,
         });
-        await this.outbox.append(tx, {
+        await this.outbox.appendDrizzle(tx, {
           aggregateType: 'voice_session',
           aggregateId: voiceSession.id,
           eventType: 'voice.session_started',
@@ -190,13 +241,13 @@ export class VoiceService {
         session_id: voiceSession.id,
         org_id: claims.oid,
         branch_id: claims.bid,
-        branch_name: session.branch.name,
+        branch_name: session.branchName,
         guest_session_id: session.id,
         table_id: voiceSession.tableId,
         locale: parsedLocale.data,
         persona,
         greeting,
-        menu_version: Number(session.branch.menuVersion),
+        menu_version: Number(session.branchMenuVersion),
         providers,
         retention_days: retentionDays,
       };
@@ -219,33 +270,34 @@ export class VoiceService {
     const scope = await this.lookup(sessionId);
     if (scope.endedAt) throw badRequest('Voice session has already ended');
 
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: scope.orgId, branchIds: [scope.branchId] },
       async (tx) => {
-        const session = await tx.voiceSession.findUniqueOrThrow({
-          where: { id: scope.sessionId },
-          select: { turnCount: true },
-        });
+        const [session] = await tx
+          .select({ turnCount: voiceSessions.turnCount })
+          .from(voiceSessions)
+          .where(eq(voiceSessions.id, scope.sessionId))
+          .limit(1);
+        if (!session) throw notFound('Voice session not found');
+
         const turnIdx = session.turnCount;
-        await tx.voiceTurn.create({
-          data: {
-            sessionId: scope.sessionId,
-            turnIdx,
-            role: body.role,
-            text: body.text,
-            intent: body.intent ?? null,
-            toolCalls: body.tool_calls as Prisma.InputJsonValue,
-            sttConfidence:
-              body.stt_confidence === null || body.stt_confidence === undefined
-                ? null
-                : new Prisma.Decimal(body.stt_confidence.toFixed(3)),
-            latencyMs: body.latency_ms as Prisma.InputJsonValue,
-          },
+        await tx.insert(voiceTurns).values({
+          sessionId: scope.sessionId,
+          turnIdx,
+          role: body.role,
+          text: body.text,
+          intent: body.intent ?? null,
+          toolCalls: body.tool_calls,
+          sttConfidence:
+            body.stt_confidence === null || body.stt_confidence === undefined
+              ? null
+              : new Decimal(body.stt_confidence).toFixed(3),
+          latencyMs: body.latency_ms,
         });
-        await tx.voiceSession.update({
-          where: { id: scope.sessionId },
-          data: { turnCount: { increment: 1 } },
-        });
+        await tx
+          .update(voiceSessions)
+          .set({ turnCount: sql`${voiceSessions.turnCount} + 1` })
+          .where(eq(voiceSessions.id, scope.sessionId));
         return { session_id: scope.sessionId, turn_idx: turnIdx };
       },
     );
@@ -256,7 +308,7 @@ export class VoiceService {
     const scope = await this.lookup(sessionId);
     if (scope.endedAt) throw badRequest('Voice session has already ended');
 
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: scope.orgId, branchIds: [scope.branchId] },
       async (tx) => {
         const eventId = await this.appendFunnelEvent(tx, scope, body);
@@ -272,36 +324,37 @@ export class VoiceService {
       return { session_id: scope.sessionId, ended_at: scope.endedAt };
     }
 
-    return this.tenant.transactionFor(
+    return this.tenant.drizzleTransactionFor(
       { orgId: scope.orgId, branchIds: [scope.branchId] },
       async (tx) => {
         const endedAt = new Date();
-        await tx.voiceSession.update({
-          where: { id: scope.sessionId },
-          data: {
+        const [updated] = await tx
+          .update(voiceSessions)
+          .set({
             outcome: body.outcome,
             turnCount: body.turn_count,
             sttConfidenceAvg:
               body.stt_confidence_avg === null
                 ? null
-                : new Prisma.Decimal(body.stt_confidence_avg.toFixed(3)),
+                : new Decimal(body.stt_confidence_avg).toFixed(3),
             totalLatencyMs: body.total_latency_ms,
             endedAt,
-          },
-        });
-        await this.audit.record(tx, {
+          })
+          .where(eq(voiceSessions.id, scope.sessionId))
+          .returning({ id: voiceSessions.id });
+        // Prisma's `update` raised P2025 here; keep the 404 for a vanished session
+        // and never commit an audit/outbox row for a row that no longer exists.
+        if (!updated) throw notFound('Voice session not found');
+        await this.audit.recordDrizzle(tx, {
           orgId: scope.orgId,
           branchId: scope.branchId,
           actorRole: 'service',
           action: 'voice.session_ended',
           entity: 'voice_session',
           entityId: scope.sessionId,
-          after: {
-            outcome: body.outcome,
-            turn_count: body.turn_count,
-          },
+          after: { outcome: body.outcome, turn_count: body.turn_count },
         });
-        await this.outbox.append(tx, {
+        await this.outbox.appendDrizzle(tx, {
           aggregateType: 'voice_session',
           aggregateId: scope.sessionId,
           eventType: 'voice.session_ended',
@@ -320,12 +373,12 @@ export class VoiceService {
   }
 
   private async appendFunnelEvent(
-    tx: Prisma.TransactionClient,
+    tx: Transaction,
     scope: VoiceSessionScope,
     body: VoiceFunnelEventRequest,
   ): Promise<bigint> {
     if (body.type === 'voice.cart_first_item') {
-      return this.outbox.append(tx, {
+      return this.outbox.appendDrizzle(tx, {
         aggregateType: 'voice_session',
         aggregateId: scope.sessionId,
         eventType: 'voice.cart_first_item',
@@ -335,7 +388,7 @@ export class VoiceService {
     }
 
     if (body.type === 'voice.checkout_intended') {
-      return this.outbox.append(tx, {
+      return this.outbox.appendDrizzle(tx, {
         aggregateType: 'voice_session',
         aggregateId: scope.sessionId,
         eventType: 'voice.checkout_intended',
@@ -344,7 +397,7 @@ export class VoiceService {
       });
     }
 
-    const eventId = await this.outbox.append(tx, {
+    const eventId = await this.outbox.appendDrizzle(tx, {
       aggregateType: 'voice_session',
       aggregateId: scope.sessionId,
       eventType: 'voice.handoff',
@@ -356,19 +409,22 @@ export class VoiceService {
     // may be null for a takeaway voice session, in which case the funnel event
     // is the only record.
     if (scope.tableId) {
-      const table = await tx.restaurantTable.findUnique({
-        where: { id: scope.tableId },
-        select: { label: true },
-      });
-      const request = await tx.humanHelpRequest.create({
-        data: {
+      const [table] = await tx
+        .select({ label: restaurantTables.label })
+        .from(restaurantTables)
+        .where(eq(restaurantTables.id, scope.tableId))
+        .limit(1);
+      const [request] = await tx
+        .insert(humanHelpRequests)
+        .values({
           branchId: scope.branchId,
           tableId: scope.tableId,
           reason: body.reason,
           status: 'requested',
-        },
-      });
-      await this.outbox.append(tx, {
+        })
+        .returning({ id: humanHelpRequests.id, requestedAt: humanHelpRequests.requestedAt });
+      if (!request) throw new Error('human help insert returned no row');
+      await this.outbox.appendDrizzle(tx, {
         aggregateType: 'human_help_request',
         aggregateId: request.id,
         eventType: 'human_help.requested',
@@ -387,10 +443,10 @@ export class VoiceService {
   }
 
   private async lookup(sessionId: string): Promise<VoiceSessionScope> {
-    const rows = await this.prisma.$queryRaw<Array<{ lookup: unknown }>>`
-      SELECT rms_voice_session_lookup(${sessionId}::uuid) AS lookup
-    `;
-    const parsed = sessionScopeSchema.safeParse(rows[0]?.lookup);
+    const result = await this.db.execute<{ lookup: unknown }>(
+      sql`SELECT rms_voice_session_lookup(${sessionId}::uuid) AS lookup`,
+    );
+    const parsed = sessionScopeSchema.safeParse(result.rows[0]?.lookup);
     if (!parsed.success) throw notFound('Voice session not found');
     return {
       sessionId: parsed.data.session_id,

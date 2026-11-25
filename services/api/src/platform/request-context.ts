@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import type { TenantContext } from '@rms/db';
+import type { TenantContext } from '@rms/db/drizzle';
 import type { PermissionKey, RoleKey } from '@rms/shared-types';
 
 /**

@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { Inject, Injectable } from '@nestjs/common';
-import type { PrismaClient } from '@prisma/client';
 import {
   and,
   asc,
@@ -14,14 +13,14 @@ import {
   restaurantTables,
   sql,
 } from '@rms/db/drizzle';
-import type { Transaction } from '@rms/db/drizzle';
+import type { DatabaseClient, Transaction } from '@rms/db/drizzle';
 import {
   razorpayWebhookEventSchema,
   stripeWebhookEventSchema,
   type PaymentMethod,
 } from '@rms/shared-types';
 import { AppConfig } from '../config/app-config.service.js';
-import { PRISMA } from '../config/tokens.js';
+import { DATABASE } from '../config/tokens.js';
 import { AuditService } from '../audit/audit.service.js';
 import { OutboxService } from '../events/outbox.service.js';
 import { OrderingService } from '../ordering/ordering.service.js';
@@ -62,8 +61,8 @@ const PROVIDER_FOR_METHOD: Record<'card' | 'upi_qr' | 'wallet', 'stripe' | 'razo
  *
  * The ledger transaction is Drizzle (ADR-011) so `PaymentService` can call the
  * ordering facades (order close + outbox) inside the same commit. Webhook inbox
- * idempotency stays on the Prisma client: it has no tenant scope and is outside
- * the ordering cluster.
+ * idempotency uses the same Drizzle client: `webhook_events` has no tenant scope
+ * and is outside the ordering cluster.
  */
 @Injectable()
 export class PaymentsService {
@@ -76,7 +75,7 @@ export class PaymentsService {
     private readonly outbox: OutboxService,
     private readonly audit: AuditService,
     private readonly logger: AppLogger,
-    @Inject(PRISMA) private readonly prisma: PrismaClient,
+    @Inject(DATABASE) private readonly db: DatabaseClient,
   ) {
     this.adapters = createAdapters(config);
   }
@@ -824,10 +823,10 @@ export class PaymentsService {
     const parsed = stripeWebhookEventSchema.safeParse(JSON.parse(rawBody.toString('utf8')));
     if (!parsed.success) throw badRequest('Malformed Stripe event');
 
-    const claim = await claimWebhookEvent(this.prisma, 'stripe', parsed.data.id, parsed.data);
+    const claim = await claimWebhookEvent(this.db, 'stripe', parsed.data.id, parsed.data);
     if (claim === 'processed') return { received: true, duplicate: true };
     if (parsed.data.type !== 'payment_intent.succeeded') {
-      await markWebhookEvent(this.prisma, 'stripe', parsed.data.id, 'processed');
+      await markWebhookEvent(this.db, 'stripe', parsed.data.id, 'processed');
       return { received: true, duplicate: false };
     }
 
@@ -843,7 +842,7 @@ export class PaymentsService {
       });
     } catch (error) {
       await markWebhookEvent(
-        this.prisma,
+        this.db,
         'stripe',
         parsed.data.id,
         'failed',
@@ -852,7 +851,7 @@ export class PaymentsService {
       throw error;
     }
 
-    await markWebhookEvent(this.prisma, 'stripe', parsed.data.id, 'processed');
+    await markWebhookEvent(this.db, 'stripe', parsed.data.id, 'processed');
     return { received: true, duplicate: false };
   }
 
@@ -870,10 +869,10 @@ export class PaymentsService {
       typeof parsed.data.payload.event_id === 'string'
         ? parsed.data.payload.event_id
         : `${parsed.data.event}-${Date.now()}`;
-    const claim = await claimWebhookEvent(this.prisma, 'razorpay', eventId, parsed.data);
+    const claim = await claimWebhookEvent(this.db, 'razorpay', eventId, parsed.data);
     if (claim === 'processed') return { received: true, duplicate: true };
     if (parsed.data.event !== 'payment.captured') {
-      await markWebhookEvent(this.prisma, 'razorpay', eventId, 'processed');
+      await markWebhookEvent(this.db, 'razorpay', eventId, 'processed');
       return { received: true, duplicate: false };
     }
 
@@ -890,17 +889,11 @@ export class PaymentsService {
         providerAmount: typeof entity.amount === 'number' ? entity.amount : null,
       });
     } catch (error) {
-      await markWebhookEvent(
-        this.prisma,
-        'razorpay',
-        eventId,
-        'failed',
-        webhookErrorMessage(error),
-      );
+      await markWebhookEvent(this.db, 'razorpay', eventId, 'failed', webhookErrorMessage(error));
       throw error;
     }
 
-    await markWebhookEvent(this.prisma, 'razorpay', eventId, 'processed');
+    await markWebhookEvent(this.db, 'razorpay', eventId, 'processed');
     return { received: true, duplicate: false };
   }
 
