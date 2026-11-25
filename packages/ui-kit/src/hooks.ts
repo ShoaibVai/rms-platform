@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { Outbox, FlushResult } from './outbox.js';
 
 function subscribeOnline(listener: () => void): () => void {
@@ -69,22 +69,33 @@ export function useOutboxCount(outbox: Outbox): number {
 export function useOutboxFlush(
   outbox: Outbox,
   onSettled?: (result: FlushResult) => void,
+  options: { enabled?: boolean } = {},
 ): { flush: () => void; lastResult: FlushResult | null } {
+  const enabled = options.enabled ?? true;
   const online = useOnline();
   const [lastResult, setLastResult] = useState<FlushResult | null>(null);
+  // Keep the callback out of `flush`'s identity: an inline handler used to make
+  // `flush` change every render, re-triggering the flush effect continuously.
+  const settledRef = useRef(onSettled);
+  useEffect(() => {
+    settledRef.current = onSettled;
+  }, [onSettled]);
 
   const flush = useCallback(() => {
     void outbox.flush().then((result) => {
       setLastResult(result);
-      onSettled?.(result);
+      settledRef.current?.(result);
     });
-  }, [onSettled, outbox]);
+  }, [outbox]);
 
   useEffect(() => {
-    if (online) flush();
-  }, [online, flush]);
+    if (enabled && online) flush();
+  }, [enabled, online, flush]);
 
-  useEffect(() => outbox.subscribe(() => flush()), [outbox, flush]);
+  useEffect(() => {
+    if (!enabled) return undefined;
+    return outbox.subscribe(() => flush());
+  }, [enabled, outbox, flush]);
 
   return { flush, lastResult };
 }

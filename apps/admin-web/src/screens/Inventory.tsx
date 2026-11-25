@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { api } from '../api.js';
 import { useAdmin } from '../state.js';
+import { PrintJobsPanel } from './PrintJobs.js';
 
 interface MovementsResponse {
   movements: Array<{
@@ -238,6 +239,8 @@ export function InventoryScreen(): JSX.Element {
           ))}
         </ul>
       </Card>
+
+      <PrintJobsPanel branchId={branchId} />
     </div>
   );
 }

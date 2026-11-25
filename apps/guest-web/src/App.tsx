@@ -1,10 +1,11 @@
-import type { CreateOrderResponse } from '@rms/shared-types';
+import { cartUpdatedPayloadSchema, type Cart, type CreateOrderResponse } from '@rms/shared-types';
 import {
   Badge,
   ConnectivityBanner,
   EmptyState,
   Button,
   Spinner,
+  connectRealtime,
   directionFor,
   useHashRoute,
   useOnline,
@@ -14,7 +15,8 @@ import {
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { outbox } from './api.js';
-import { useCart } from './cart.js';
+import { useCartOverlay } from './cart.js';
+import { cartQueryKey, useGuestCart } from './cart-sync.js';
 import { loadSession, mintSession, type GuestSession } from './session.js';
 import { CartScreen } from './screens/Cart.js';
 import { LandingScreen } from './screens/Landing.js';
@@ -26,11 +28,16 @@ export function App(): JSX.Element {
   const [session, setSession] = useState<GuestSession | null>(() => loadSession());
   const [booting, setBooting] = useState(false);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [locale, setLocale] = useState<'en' | 'bn'>(() => loadSession()?.locale ?? 'en');
   const { path, navigate } = useHashRoute('/menu');
   const online = useOnline();
   const pending = useOutboxCount(outbox);
-  const cartCount = useCart((state) => state.lines.reduce((sum, line) => sum + line.qty, 0));
+  const queryClient = useQueryClient();
+  const cart = useGuestCart(session?.branch.id ?? '');
+  const settleCartOps = useCartOverlay((state) => state.settle);
+  const resetCartOps = useCartOverlay((state) => state.reset);
+  const cartCount = cart.cart?.items.reduce((sum, line) => sum + line.qty, 0) ?? 0;
 
   // QR landing: `?table=<qr_token>` mints the guest session (CUS-01).
   useEffect(() => {
@@ -49,6 +56,91 @@ export function App(): JSX.Element {
       )
       .finally(() => setBooting(false));
   }, []);
+
+  /**
+   * ADR-002: one guest socket for the whole app. `cart.updated` carries the full
+   * snapshot, so the client only applies a strictly newer version and ignores a
+   * replay that is behind what is already on screen.
+   */
+  useEffect(() => {
+    if (!session) return;
+    const connection = connectRealtime({
+      namespace: '/guest',
+      token: session.session_token,
+      cursorKey: 'rms.guest.lastEventId',
+      onEvent: (envelope) => {
+        if (envelope.type !== 'cart.updated') return;
+        const parsed = cartUpdatedPayloadSchema.safeParse(envelope.payload);
+        if (!parsed.success) return;
+        const snapshot = parsed.data;
+        const key = cartQueryKey(session.branch.id);
+        const current = queryClient.getQueryData<Cart>(key);
+        if (current && snapshot.version <= current.version) return;
+        queryClient.setQueryData(key, {
+          guest_session_id: snapshot.guest_session_id,
+          cart_id: snapshot.cart_id,
+          table_id: snapshot.table_id,
+          version: snapshot.version,
+          status: snapshot.status,
+          items: snapshot.items,
+          totals: snapshot.totals,
+          filters: snapshot.filters,
+        } satisfies Cart);
+      },
+      onResync: () => {
+        void queryClient.invalidateQueries();
+      },
+    });
+    return () => connection.disconnect();
+  }, [queryClient, session]);
+
+  /**
+   * One flush owner (ADR-006): cart writes settle their optimistic overlay rows,
+   * and an accepted queued order follows the guest to the order screen.
+   */
+  useOutboxFlush(
+    outbox,
+    (result) => {
+      const settled = [...result.accepted, ...result.rejected];
+      const cartKeys = settled
+        .filter((entry) => entry.write.path.startsWith('/g/cart'))
+        .map((entry) => entry.write.key);
+      if (cartKeys.length > 0) {
+        // Refetch first so the server snapshot replaces the optimistic row, then
+        // drop the overlay entries that produced it (no visible flicker).
+        void queryClient
+          .invalidateQueries({ queryKey: ['cart'] })
+          .finally(() => settleCartOps(cartKeys));
+      }
+      if (result.rejected.some((entry) => entry.write.path === '/g/cart/checkout')) {
+        setSyncNotice(
+          'Your saved order could not be placed because the cart changed — review it and try again.',
+        );
+      } else if (result.rejected.some((entry) => entry.write.path.startsWith('/g/cart'))) {
+        setSyncNotice('A saved cart change could not be applied — the cart was refreshed.');
+      }
+
+      for (const accepted of result.accepted) {
+        // `/g/orders` is the pre-ADR-013 queue; both return `{ order, order_events_cursor }`.
+        if (accepted.write.path !== '/g/orders' && accepted.write.path !== '/g/cart/checkout') {
+          continue;
+        }
+        const response = accepted.response as CreateOrderResponse | null;
+        const orderId = response?.order?.id;
+        if (!orderId) continue;
+        resetCartOps();
+        void queryClient.invalidateQueries({ queryKey: ['order', orderId] });
+        onAcceptedOrder(orderId);
+      }
+    },
+    // Never replay a guest write without a token: a 401 is terminal in the
+    // outbox and would drop the queued order instead of retrying later.
+    { enabled: Boolean(session) },
+  );
+
+  function onAcceptedOrder(orderId: string): void {
+    navigate(`/order/${orderId}`);
+  }
 
   if (!session) {
     if (booting) {
@@ -94,6 +186,14 @@ export function App(): JSX.Element {
         </div>
         <div className="guest-shell pb-2">
           <ConnectivityBanner online={online} pending={pending} />
+          {syncNotice ? (
+            <p className="m-0 mt-2 text-xs text-muted" role="status">
+              {syncNotice}{' '}
+              <button type="button" className="underline" onClick={() => setSyncNotice(null)}>
+                dismiss
+              </button>
+            </p>
+          ) : null}
         </div>
       </header>
 
@@ -103,6 +203,7 @@ export function App(): JSX.Element {
             session={session}
             locale={locale}
             onMenu={() => navigate('/menu')}
+            onCart={() => navigate('/cart')}
             onOrder={(id) => navigate(`/order/${id}`)}
           />
         ) : orderMatch?.[1] ? (
@@ -115,10 +216,7 @@ export function App(): JSX.Element {
             onOrder={(id) => navigate(`/order/${id}`)}
           />
         ) : path === '/queued' ? (
-          <QueuedScreen
-            onMenu={() => navigate('/menu')}
-            onOrder={(id) => navigate(`/order/${id}`)}
-          />
+          <QueuedScreen onMenu={() => navigate('/menu')} />
         ) : (
           <>
             <MenuScreen
@@ -145,27 +243,8 @@ export function App(): JSX.Element {
   );
 }
 
-function QueuedScreen({
-  onMenu,
-  onOrder,
-}: {
-  onMenu: () => void;
-  onOrder: (id: string) => void;
-}): JSX.Element {
-  const queryClient = useQueryClient();
+function QueuedScreen({ onMenu }: { onMenu: () => void }): JSX.Element {
   const pending = useOutboxCount(outbox);
-
-  useOutboxFlush(outbox, (result) => {
-    for (const accepted of result.accepted) {
-      if (accepted.write.path !== '/g/orders') continue;
-      const response = accepted.response as CreateOrderResponse | null;
-      const orderId = response?.order?.id;
-      if (orderId) {
-        void queryClient.invalidateQueries({ queryKey: ['order', orderId] });
-        onOrder(orderId);
-      }
-    }
-  });
 
   return (
     <div className="guest-shell space-y-4 pt-6">

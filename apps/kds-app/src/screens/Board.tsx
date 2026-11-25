@@ -1,4 +1,4 @@
-import type { KdsReprintResponse, KdsTicket, KdsTicketsResponse } from '@rms/shared-types';
+import type { KdsTicket, KdsTicketsResponse, PrintJob, PrintJobsResponse } from '@rms/shared-types';
 import {
   AllergyCallout,
   Badge,
@@ -7,17 +7,23 @@ import {
   ErrorState,
   Skeleton,
   TicketAge,
+  createPrintJobClient,
+  isPrintJobSettled,
+  printJobStatusTone,
   problemText,
   useOnline,
   useOutboxFlush,
 } from '@rms/ui-kit';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api, outbox } from '../api.js';
 import type { StaffSession } from '../auth.js';
 
 const STATIONS = ['expo', 'grill', 'fry', 'cold'] as const;
 type Station = (typeof STATIONS)[number];
+
+/** OPS-09 / UI-25: the reprint endpoint returns a `print_jobs.id` to follow. */
+const printClient = createPrintJobClient(api);
 
 export function BoardScreen({ session }: { session: StaffSession }): JSX.Element {
   const queryClient = useQueryClient();
@@ -25,7 +31,9 @@ export function BoardScreen({ session }: { session: StaffSession }): JSX.Element
   const [station, setStation] = useState<Station>('expo');
   const [bumped, setBumped] = useState<Set<string>>(new Set());
   const [message, setMessage] = useState<string | null>(null);
-  const [reprint, setReprint] = useState<Record<string, string>>({});
+  const [reprintStatus, setReprintStatus] = useState<Record<string, PrintJob['status']>>({});
+  const [trackedJobs, setTrackedJobs] = useState<Record<string, string>>({});
+  const branchId = session.staff.branch_ids[0] ?? '';
 
   const tickets = useQuery({
     queryKey: ['tickets', station],
@@ -35,6 +43,39 @@ export function BoardScreen({ session }: { session: StaffSession }): JSX.Element
       ),
     refetchInterval: online ? 20_000 : false,
   });
+
+  // The worker owns the queued → printed/partial/failed transition, so a reprint
+  // polls the ledger briefly. A printer outage never blocks bumping.
+  const printJobs = useQuery({
+    queryKey: ['print-jobs', branchId],
+    queryFn: () => printClient.list(branchId, 50),
+    enabled: Boolean(branchId) && Object.keys(trackedJobs).length > 0,
+    refetchInterval: (query) => {
+      const data: PrintJobsResponse | undefined = query.state.data;
+      const unsettled = Object.values(trackedJobs).some((jobId) => {
+        const job = data?.jobs.find((candidate) => candidate.id === jobId);
+        return !job || !isPrintJobSettled(job);
+      });
+      return unsettled ? 2_500 : false;
+    },
+  });
+
+  useEffect(() => {
+    const data = printJobs.data;
+    if (!data) return;
+    setReprintStatus((current) => {
+      let changed = false;
+      const next = { ...current };
+      for (const [orderId, jobId] of Object.entries(trackedJobs)) {
+        const job = data.jobs.find((candidate) => candidate.id === jobId);
+        if (job && next[orderId] !== job.status) {
+          next[orderId] = job.status;
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [printJobs.data, trackedJobs]);
 
   // Clear the optimistic "pending sync" marks only for writes the server accepted.
   useOutboxFlush(outbox, (result) => {
@@ -90,11 +131,10 @@ export function BoardScreen({ session }: { session: StaffSession }): JSX.Element
   const reprintTicket = async (ticket: KdsTicket): Promise<void> => {
     setMessage(null);
     try {
-      const result = await api.post<KdsReprintResponse>(
-        `/s/kds/tickets/${ticket.order_id}/reprint`,
-      );
-      setReprint((current) => ({ ...current, [ticket.order_id]: result.status }));
-      setMessage(`Reprint ${result.status} · ${ticket.order_no}.`);
+      const result = await printClient.reprint(ticket.order_id);
+      setTrackedJobs((current) => ({ ...current, [ticket.order_id]: result.print_job_id }));
+      setReprintStatus((current) => ({ ...current, [ticket.order_id]: 'queued' }));
+      setMessage(`Reprint queued · ${ticket.order_no} · job ${result.print_job_id.slice(0, 8)}`);
     } catch (caught) {
       setMessage(problemText(caught));
     }
@@ -165,7 +205,8 @@ export function BoardScreen({ session }: { session: StaffSession }): JSX.Element
               ticket={ticket}
               station={station}
               bumped={bumped}
-              reprintStatus={reprint[ticket.order_id]}
+              reprintStatus={reprintStatus[ticket.order_id]}
+              printJobId={trackedJobs[ticket.order_id]}
               onBump={(lineId) => void bump(lineId)}
               onBumpAll={() => void bumpAll(ticket)}
               onRecall={(lineId) => void recall(ticket, lineId)}
@@ -184,6 +225,7 @@ function TicketColumn({
   station,
   bumped,
   reprintStatus,
+  printJobId,
   onBump,
   onBumpAll,
   onRecall,
@@ -193,7 +235,8 @@ function TicketColumn({
   ticket: KdsTicket;
   station: Station;
   bumped: Set<string>;
-  reprintStatus: string | undefined;
+  reprintStatus: PrintJob['status'] | undefined;
+  printJobId: string | undefined;
   onBump: (lineId: string) => void;
   onBumpAll: () => void;
   onRecall: (lineId: string) => void;
@@ -248,7 +291,12 @@ function TicketColumn({
           Reprint
         </button>
         {reprintStatus ? (
-          <Badge tone={reprintStatus === 'failed' ? 'danger' : 'ok'}>print {reprintStatus}</Badge>
+          <Badge tone={printJobStatusTone(reprintStatus)}>
+            <span data-testid="print-status">print {reprintStatus}</span>
+            {printJobId ? (
+              <span className="text-[0.6rem] text-muted"> #{printJobId.slice(0, 6)}</span>
+            ) : null}
+          </Badge>
         ) : null}
       </div>
 

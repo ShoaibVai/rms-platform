@@ -1,4 +1,6 @@
-import { expect, type Page } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
+import { expect, type APIRequestContext, type BrowserContext, type Page } from '@playwright/test';
+import type { GuestSessionResponse } from '@rms/shared-types';
 
 /** Base URLs: local previews by default, nginx when STAGING_URL is set. */
 export const BASE = process.env.STAGING_URL ?? 'http://127.0.0.1';
@@ -38,4 +40,42 @@ export async function addFirstDish(page: Page): Promise<void> {
 export function uniqueTable(base: string): string {
   // Seed ships qr-branch-1-t01..t12; rotate through a few so tests do not share a session.
   return base;
+}
+
+/** Mint a guest session over HTTP so a spec can act as "another device". */
+export async function mintGuestSession(
+  request: APIRequestContext,
+  qrToken: string,
+): Promise<GuestSessionResponse> {
+  const response = await request.post(new URL('/g/session', APP.guest).toString(), {
+    data: { qr_token: qrToken },
+  });
+  expect(response.ok(), `mint session for ${qrToken}`).toBeTruthy();
+  return (await response.json()) as GuestSessionResponse;
+}
+
+/** Runs in the page before any script: seeds the minted guest session. */
+function seedSessionScript(value: string): void {
+  const storage = (
+    globalThis as unknown as {
+      localStorage: { setItem: (key: string, value: string) => void };
+    }
+  ).localStorage;
+  storage.setItem('rms.guest.session', value);
+}
+
+/** Seed a minted session into a fresh context, so the app skips the QR mint. */
+export async function seedGuestSession(
+  context: BrowserContext,
+  session: GuestSessionResponse,
+): Promise<void> {
+  await context.addInitScript(seedSessionScript, JSON.stringify(session));
+}
+
+/** Guest-token request headers for a server-side cart mutation. */
+export function guestHeaders(session: GuestSessionResponse): Record<string, string> {
+  return {
+    authorization: `Bearer ${session.session_token}`,
+    'idempotency-key': randomUUID(),
+  };
 }

@@ -1,9 +1,19 @@
 import type { GuestBranchInfo, MenuItem, MenuResponse } from '@rms/shared-types';
-import { Badge, Button, ErrorState, Skeleton, formatMoney, pickI18n, t } from '@rms/ui-kit';
+import {
+  Badge,
+  Button,
+  ErrorState,
+  Skeleton,
+  addMoney,
+  formatMoney,
+  pickI18n,
+  problemText,
+  t,
+} from '@rms/ui-kit';
 import { useQuery } from '@tanstack/react-query';
 import { useMemo, useState } from 'react';
 import { api } from '../api.js';
-import { useCart, type CartLine } from '../cart.js';
+import { useCartActions } from '../cart-sync.js';
 import type { GuestSession } from '../session.js';
 
 export function MenuScreen({
@@ -323,7 +333,9 @@ export function ItemSheet({
   const [selected, setSelected] = useState<Record<string, string[]>>({});
   const [qty, setQty] = useState(1);
   const [notes, setNotes] = useState('');
-  const add = useCart((state) => state.add);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const actions = useCartActions(session.branch.id);
 
   if (detail.isPending) {
     return (
@@ -464,22 +476,45 @@ export function ItemSheet({
           </div>
           <Button
             size="lg"
-            disabled={missingRequired}
+            disabled={missingRequired || busy}
             onClick={() => {
-              add({
-                menuItemId: item.id,
-                name: pickI18n(item.name, locale),
-                unitPrice: item.price,
-                qty,
-                modifiers: mods,
-                ...(notes.trim() ? { notes: notes.trim() } : {}),
-              } satisfies CartLine);
-              onAdded();
+              const trimmedNotes = notes.trim();
+              setBusy(true);
+              setError(null);
+              void actions
+                .add(
+                  {
+                    menu_item_id: item.id,
+                    qty,
+                    modifier_ids: mods.map((modifier) => modifier.id),
+                    ...(trimmedNotes ? { notes: trimmedNotes } : {}),
+                  },
+                  {
+                    menu_item_id: item.id,
+                    name: pickI18n(item.name, locale),
+                    // The server snapshot folds modifiers into `unit_price`.
+                    unit_price: addMoney(
+                      item.price,
+                      ...mods.map((modifier) => modifier.price_delta),
+                    ),
+                    qty,
+                    modifiers: mods,
+                    notes: trimmedNotes || null,
+                  },
+                )
+                .then(onAdded)
+                .catch((caught: unknown) => setError(problemText(caught)))
+                .finally(() => setBusy(false));
             }}
           >
-            Add to order
+            {busy ? 'Adding…' : 'Add to order'}
           </Button>
         </div>
+        {error ? (
+          <p className="m-0 text-sm text-danger" role="alert">
+            {error}
+          </p>
+        ) : null}
       </div>
     </div>
   );

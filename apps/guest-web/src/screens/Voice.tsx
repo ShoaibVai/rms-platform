@@ -4,32 +4,37 @@ import {
   Badge,
   Button,
   Card,
-  EmptyState,
   Field,
   Spinner,
+  enqueueGuestCartWrite,
   formatMoney,
+  isVoiceSessionRequired,
   pickI18n,
   problemText,
+  useOnline,
 } from '@rms/ui-kit';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../api.js';
+import { api, outbox } from '../api.js';
+import { useCartOverlay } from '../cart.js';
+import { agentClient, cartClient, cartQueryKey, useGuestCart } from '../cart-sync.js';
 import type { GuestSession } from '../session.js';
 import { VoiceClient } from '../voice.js';
 
 /**
  * SCR-01/02 (CUS-11/13/14): persona greeting + conversational ordering with a
  * live transcript, live cart, menu highlighting, quick replies, allergy chips
- * and a text fallback. Voice is always optional.
+ * and a text fallback. Voice is always optional: when the WS is unavailable the
+ * quick-reply chips still add to the durable cart (ADR-013).
  */
 
-const ALLERGENS = ['peanuts', 'tree nuts', 'dairy', 'gluten', 'shellfish', 'egg'];
-const QUICK_REPLIES = [
+const FALLBACK_REPLIES = [
   "What's popular?",
   'Show vegetarian options',
   'Something spicy',
   'Checkout my order',
 ];
+const ALLERGENS = ['peanuts', 'tree nuts', 'dairy', 'gluten', 'shellfish', 'egg'];
 const STATE_LABEL: Record<VoiceFsmState, string> = {
   idle: 'Ready',
   listening: 'Listening',
@@ -51,25 +56,38 @@ export function VoiceScreen({
   session,
   locale,
   onMenu,
+  onCart,
   onOrder,
 }: {
   session: GuestSession;
   locale: 'en' | 'bn';
   onMenu: () => void;
+  onCart: () => void;
   onOrder: (id: string) => void;
 }): JSX.Element {
   const queryClient = useQueryClient();
-  const onOrderRef = useRef(onOrder);
-  useEffect(() => {
-    onOrderRef.current = onOrder;
-  }, [onOrder]);
+  const online = useOnline();
   const menuQuery = useQuery({
     queryKey: ['menu', session.branch.id],
     queryFn: () => api.get<MenuResponse>('/g/menu'),
     staleTime: 60_000,
   });
   const menu = menuQuery.data;
+  const { cart } = useGuestCart(session.branch.id);
+  const pushCartOp = useCartOverlay((state) => state.push);
+  const quickReplies = useQuery({
+    queryKey: ['agent-quick-replies', session.branch.id, locale],
+    queryFn: () => agentClient.quickReplies(locale),
+    staleTime: 120_000,
+  });
+  const replies = quickReplies.data?.replies ?? [];
+
   const clientRef = useRef<VoiceClient | null>(null);
+  // Kept in a ref so a re-rendered callback never reconnects the WS session.
+  const onOrderRef = useRef(onOrder);
+  useEffect(() => {
+    onOrderRef.current = onOrder;
+  }, [onOrder]);
   const [attempt, setAttempt] = useState(0);
   const [connected, setConnected] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
@@ -78,7 +96,6 @@ export function VoiceScreen({
   const [state, setState] = useState<VoiceFsmState>('idle');
   const [turns, setTurns] = useState<Turn[]>([]);
   const [partial, setPartial] = useState('');
-  const [cart, setCart] = useState<Cart | null>(null);
   const [listening, setListening] = useState(false);
   const [text, setText] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -113,7 +130,13 @@ export function VoiceScreen({
             break;
           case 'cart.delta': {
             const parsed = cartSchema.safeParse(frame.cart);
-            if (parsed.success) setCart(parsed.data);
+            if (!parsed.success) break;
+            // ADR-013: apply the snapshot only when it is newer than what we hold.
+            const key = cartQueryKey(session.branch.id);
+            const current = queryClient.getQueryData<Cart>(key);
+            if (!current || parsed.data.version > current.version) {
+              queryClient.setQueryData(key, parsed.data);
+            }
             break;
           }
           case 'order.created':
@@ -151,7 +174,7 @@ export function VoiceScreen({
       client.close();
       clientRef.current = null;
     };
-  }, [attempt, locale, queryClient, session.session_token]);
+  }, [attempt, locale, queryClient, session.branch.id, session.session_token]);
 
   const highlighted = useMemo(() => {
     const spoken = `${turns
@@ -198,6 +221,76 @@ export function VoiceScreen({
     client.sendText(trimmed);
   };
 
+  /**
+   * UI-11: a quick reply either goes through the live agent (which adds the item
+   * with tools) or, with no session, straight into the durable cart.
+   */
+  const applyQuickReply = async (reply: {
+    label: string;
+    menu_item_id: string;
+    price: string;
+  }): Promise<void> => {
+    if (connected) {
+      send(`Add ${reply.label}`);
+      return;
+    }
+    setError(null);
+    try {
+      if (!online) {
+        const queued = await enqueueGuestCartWrite(outbox, {
+          kind: 'add',
+          body: { menu_item_id: reply.menu_item_id, qty: 1, modifier_ids: [] },
+        });
+        pushCartOp({
+          key: queued.key,
+          kind: 'add',
+          add: {
+            menu_item_id: reply.menu_item_id,
+            name: reply.label,
+            unit_price: reply.price,
+            qty: 1,
+            modifiers: [],
+            notes: null,
+          },
+        });
+        setNotice(`${reply.label} saved — it will sync with your cart.`);
+        return;
+      }
+      const next = await cartClient.add({
+        menu_item_id: reply.menu_item_id,
+        qty: 1,
+        modifier_ids: [],
+      });
+      queryClient.setQueryData(cartQueryKey(session.branch.id), next);
+      setNotice(`Added ${reply.label}.`);
+    } catch (caught) {
+      setError(problemText(caught));
+    }
+  };
+
+  /** UI-16: typed turns attach to the active session; no implicit session is made. */
+  const submitText = async (): Promise<void> => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setError(null);
+    setTurns((current) => [...current, { role: 'guest', text: trimmed }]);
+    setText('');
+    if (connected) {
+      clientRef.current?.sendText(trimmed);
+      return;
+    }
+    try {
+      await agentClient.turn({ role: 'guest', text: trimmed, tool_calls: [], latency_ms: {} });
+      setNotice('Saved to your voice session.');
+    } catch (caught) {
+      if (isVoiceSessionRequired(caught)) {
+        setNotice('The voice waiter needs an active session — tap “Try again” to reconnect.');
+        return;
+      }
+      setError(problemText(caught));
+    }
+  };
+
   const callHuman = async (): Promise<void> => {
     setHelpSent(true);
     try {
@@ -208,25 +301,6 @@ export function VoiceScreen({
       setError(problemText(caught));
     }
   };
-
-  if (connectError) {
-    return (
-      <div className="guest-shell space-y-4 pt-6">
-        <EmptyState
-          title="The voice waiter is unavailable"
-          hint={connectError}
-          action={
-            <div className="flex gap-2">
-              <Button onClick={() => setAttempt((value) => value + 1)}>Try again</Button>
-              <Button variant="ghost" onClick={onMenu}>
-                Browse the menu
-              </Button>
-            </div>
-          }
-        />
-      </div>
-    );
-  }
 
   return (
     <div className="guest-shell space-y-4 pt-4">
@@ -252,6 +326,20 @@ export function VoiceScreen({
           </button>
         </div>
       </section>
+
+      {connectError ? (
+        <p className="m-0 rounded-lg border border-line px-3 py-2 text-sm" role="status">
+          The voice waiter is unavailable ({connectError}). You can still add dishes with the quick
+          picks below.{' '}
+          <button
+            type="button"
+            className="underline"
+            onClick={() => setAttempt((value) => value + 1)}
+          >
+            Try again
+          </button>
+        </p>
+      ) : null}
 
       {notice ? (
         <p className="m-0 rounded-lg border border-line px-3 py-2 text-sm" role="status">
@@ -284,7 +372,7 @@ export function VoiceScreen({
       ) : null}
 
       <Card className="max-h-[42dvh] space-y-2 overflow-y-auto p-4">
-        {!connected ? (
+        {!connected && !connectError ? (
           <div className="flex items-center gap-2 text-sm text-muted">
             <Spinner /> Opening the voice waiter.
           </div>
@@ -328,25 +416,39 @@ export function VoiceScreen({
       </div>
 
       <div className="flex flex-wrap gap-2">
-        {QUICK_REPLIES.map((reply) => (
-          <button
-            key={reply}
-            type="button"
-            className="rms-chip"
-            onClick={() => send(reply)}
-            disabled={!connected}
-          >
-            {reply}
-          </button>
-        ))}
+        {replies.length > 0
+          ? replies.map((reply) => (
+              <button
+                key={reply.id}
+                type="button"
+                className="rms-chip"
+                data-testid="quick-reply"
+                onClick={() => void applyQuickReply(reply)}
+              >
+                <span className="font-semibold">{reply.label}</span>
+                <span className="text-xs text-muted">
+                  {formatMoney(reply.price, { currency: session.branch.currency })}
+                </span>
+              </button>
+            ))
+          : FALLBACK_REPLIES.map((reply) => (
+              <button
+                key={reply}
+                type="button"
+                className="rms-chip"
+                onClick={() => send(reply)}
+                disabled={!connected}
+              >
+                {reply}
+              </button>
+            ))}
       </div>
 
       <form
         className="flex items-end gap-2"
         onSubmit={(event) => {
           event.preventDefault();
-          send(text);
-          setText('');
+          void submitText();
         }}
       >
         <div className="flex-1">
@@ -360,7 +462,7 @@ export function VoiceScreen({
             />
           </Field>
         </div>
-        <Button type="submit" disabled={!connected || text.trim() === ''}>
+        <Button type="submit" disabled={text.trim() === ''}>
           Send
         </Button>
       </form>
@@ -428,9 +530,15 @@ export function VoiceScreen({
               <span>Total</span>
               <span>{formatMoney(cart.totals.total)}</span>
             </div>
-            <Button size="lg" className="w-full" onClick={() => clientRef.current?.checkout()}>
-              Place this order
-            </Button>
+            {connected ? (
+              <Button size="lg" className="w-full" onClick={() => clientRef.current?.checkout()}>
+                Place this order
+              </Button>
+            ) : (
+              <Button size="lg" className="w-full" onClick={onCart}>
+                Review and place your order
+              </Button>
+            )}
             <p className="m-0 text-xs text-muted">
               The waiter repeats the order before sending it to the kitchen.
             </p>
