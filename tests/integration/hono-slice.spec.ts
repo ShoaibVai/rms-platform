@@ -312,10 +312,43 @@ describe.skipIf(!enabled)('Hono guest read slice', () => {
     const recipes = await api<{ recipes: unknown[] }>('/a/recipes', { token: managerToken });
     expect(recipes.status).toBe(200);
 
-    const ingredients = await api<{ ingredients: unknown[] }>('/a/recipes/ingredients', {
+    const ingredients = await api<{ ingredients: Array<{ id: string }> }>(
+      '/a/recipes/ingredients',
+      {
+        token: managerToken,
+      },
+    );
+    expect(ingredients.status).toBe(200);
+
+    // Ported write path (Drizzle): saving a recipe recomputes plate cost/margin
+    // and writes the audit row in the same transaction.
+    const adminItems = await api<Array<{ id: string; slug: string }>>('/a/menu/items', {
       token: managerToken,
     });
-    expect(ingredients.status).toBe(200);
+    const recipeItem =
+      adminItems.body.find((item) => item.slug === 'chicken-tikka') ?? adminItems.body[0];
+    const ingredientId = ingredients.body.ingredients[0]?.id;
+    if (!recipeItem || !ingredientId) throw new Error('seed has no recipe fixtures');
+
+    const putRecipe = await api<{
+      menu_item_id: string;
+      plate_cost: string;
+      margin: string;
+      yield_portions: number;
+      items: unknown[];
+    }>(`/a/recipes/${recipeItem.id}`, {
+      method: 'PUT',
+      token: managerToken,
+      body: {
+        yield_portions: 2,
+        items: [{ ingredient_id: ingredientId, qty_per_portion: '0.5000' }],
+      },
+    });
+    expect(putRecipe.status).toBe(200);
+    expect(putRecipe.body).toMatchObject({ menu_item_id: recipeItem.id, yield_portions: 2 });
+    expect(putRecipe.body.plate_cost).toMatch(/^\d+\.\d{2}$/);
+    expect(putRecipe.body.margin).toMatch(/^-?\d+\.\d{2}$/);
+    expect(putRecipe.body.items).toHaveLength(1);
 
     const suppliers = await api<{ suppliers: unknown[] }>('/a/suppliers', {
       token: managerToken,
