@@ -6,11 +6,10 @@ Operating guide for humans and AI agents. Read this before changing code.
 **Repo root:** `rms-platform/` (the monorepo). All paths below are relative to it.
 
 > **Migration in progress (2026-11-24):** ADR-010…015 move the platform to
-> Hono, Drizzle ORM and a shared Vercel AI SDK agent. Stage 1 (`packages/db`)
-> is implemented; the Nest API, worker, voice gateway and PWAs remain on the
-> pre-migration stack until their stages are green. During this window:
-> `@rms/db` is the legacy Prisma surface and `@rms/db/drizzle` is the new one.
-> Do not add Prisma models or Nest controllers; port them.
+> Hono, Drizzle ORM and a shared Vercel AI SDK agent. Stages 0–3 are green and
+> `packages/db` is Drizzle-only: Prisma has been removed, so `@rms/db` and
+> `@rms/db/drizzle` both resolve to the Drizzle surface. Do not add Prisma
+> models or Nest controllers; port any residual Nest code.
 
 ---
 
@@ -21,7 +20,7 @@ a staff PWA, a kitchen display (KDS), and a multi-branch admin back office.
 TypeScript end to end.
 
 **Current state:** Phases 1–4 are in place — pnpm workspace, `@rms/shared-types`
-contracts, `@rms/db` Prisma schema + migrations + complete RLS, idempotent seed, CI gates,
+contracts, `@rms/db` Drizzle schema + migrations + complete RLS, idempotent seed, CI gates,
 `services/api` (auth/RBAC, tenancy, menu, QR/session, ordering, KDS, floor, payments stub,
 voice bridge, outbox + Socket.IO from `/i` cart to checkout), `services/worker` (outbox
 relay + print/inventory/notify/loyalty/report-rollup/retention/DLQ),
@@ -88,7 +87,7 @@ rms-platform/
 │   └── voice-gateway/    # STT → LLM → TTS pipeline            (ADR-005)
 ├── packages/
 │   ├── shared-types/     # REST/event/WS contracts + zod       (@rms/shared-types)
-│   ├── db/               # Prisma schema, migrations, seed     (@rms/db)
+│   ├── db/               # Drizzle schema, migrations, seed    (@rms/db)
 │   └── ui-kit/           # shared React, Socket.IO client      (@rms/ui-kit)
 ├── infra/
 │   ├── nginx/nginx.conf  # TLS, static PWAs, /g /s /a /i, WS upgrade
@@ -131,7 +130,7 @@ voice-gateway ──service token──> api /i          (never touches the data
 | Package manager | pnpm 11 workspaces                           | one lockfile; no npm/yarn mixing                                  |
 | Language        | TypeScript 5.x, `strict`                     | no `any` in exported contracts                                    |
 | API             | Hono 4 modular monolith                      | ADR-001 + ADR-010; NestJS until the API stage                     |
-| ORM             | Drizzle ORM 0.45                             | ADR-011; Prisma is legacy-only until the API stage                |
+| ORM             | Drizzle ORM 0.45                             | ADR-011; Drizzle only, Prisma removed                             |
 | Database        | PostgreSQL 16                                | RLS required (ADR-004); policies stay SQL                         |
 | Cache / bus     | Redis 7                                      | streams, BullMQ, socket adapter, FSM                              |
 | Realtime        | Socket.IO 4.8.4 + `@socket.io/redis-adapter` | ADR-002; one server inside `api`                                  |
@@ -158,7 +157,6 @@ optional reading.
 | Skill                       | Load when                                                                           |
 | --------------------------- | ----------------------------------------------------------------------------------- |
 | `nestjs-best-practices`     | any `services/api` module, DI provider, guard, interceptor, gateway, testing module |
-| `prisma-client-api`         | Prisma queries, transactions, relations, selects, nested writes                     |
 | `typescript-best-practices` | types/contracts, generics, narrowing, module boundaries                             |
 | `vitest`                    | unit, contract and integration tests; mocks, fixtures, fake timers                  |
 | `security-best-practices`   | auth, RBAC, tokens, input validation, webhooks, rate limits, secrets                |
@@ -318,7 +316,7 @@ Rules:
 - Module directories are singular (`ordering`, not `orders`).
 - Packages: `@rms/shared-types`, `@rms/db`, `@rms/ui-kit`.
 - TypeScript internals: `camelCase`. Database columns and all wire JSON: `snake_case`.
-  Map once at the boundary (Prisma `@map`, DTO serializers). Do not leak both styles.
+  Map once at the boundary (Drizzle column names, DTO serializers). Do not leak both styles.
 - Events: `order.item_voided`. Permissions: `orders.void`. Env: `SCREAMING_SNAKE_CASE`.
 - Tests: `*.spec.ts` co-located; cross-workspace suites under `tests/<kind>/`.
 - Indexes: `idx_{table}_{purpose}`. Constraints: `fk_{table}_{target}` when named.
@@ -327,7 +325,7 @@ Rules:
 
 - `strict: true`, `noUncheckedIndexedAccess: true`. `unknown` + zod instead of `any`.
 - Money: decimal **string** at REST/WS/event boundaries (`"1120.00"`),
-  `Prisma.Decimal` internally. Never `number`, never floating-point math.
+  `Decimal` (`@rms/db/drizzle`) internally. Never `number`, never floating-point math.
 - Time: ISO 8601 UTC strings on the wire; `timestamptz` in the DB; never local time.
 - IDs: UUID strings. `outbox_events.id` is a `bigint` cursor exposed as a number.
   `order_no` is a human-readable per-branch daily sequence, not a primary key.
@@ -378,7 +376,7 @@ Rules:
 - Provider adapters are tested with recorded fixtures/fakes. Never call a paid
   provider from a test.
 - `packages/ai` and `services/voice-gateway` must fail CI if they import
-  `@rms/db`, `drizzle-orm`, `pg`, Prisma or `DATABASE_URL`.
+  `@rms/db`, `drizzle-orm`, `pg` or `DATABASE_URL`.
 
 ### Comments, docs, commits
 
@@ -472,9 +470,10 @@ reservations, reports, reviews, settings/RBAC, staffing), payment webhooks and
 the four Socket.IO namespaces with offline replay (`services/api/src/hono/*`,
 `dist/hono/main.js`). Idempotency is mounted per surface, and `@rms/ui-kit`
 exports the `hc<AppType>` RPC client (`packages/ui-kit/src/rpc.ts`, ADR-015).
-Remaining: the Prisma→Drizzle service swap and the pending contract additions;
-`dist/main.js` is still the Nest entrypoint and owns live fan-out
-(`HONO_SOCKET_EMITTER=false`). Stage 5 (PWA alignment) is not started.
+The Prisma→Drizzle service and seed swap is complete and Prisma has been
+removed. Remaining: the pending contract additions; `dist/main.js` is still the
+Nest entrypoint and owns live fan-out (`HONO_SOCKET_EMITTER=false`). Stage 5
+(PWA alignment) is not started.
 
 ---
 

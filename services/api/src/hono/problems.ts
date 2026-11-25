@@ -4,32 +4,17 @@ import { ProblemException, type ProblemBody } from '../platform/problems.js';
 import { currentRequestContext } from '../platform/request-context.js';
 import type { HonoContainer } from './container.js';
 
-interface PrismaLikeError {
-  code?: unknown;
-}
-
-function isPrismaKnownError(error: unknown): error is PrismaLikeError {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    typeof (error as { code?: unknown }).code === 'string' &&
-    (error as { code: string }).code.startsWith('P')
-  );
-}
-
-function prismaProblem(code: string): ProblemBody | null {
-  switch (code) {
-    case 'P2025':
-      return { type: 'https://rms.example/errors/not-found', title: 'Not found', status: 404 };
-    case 'P2002':
-      return { type: 'https://rms.example/errors/conflict', title: 'Conflict', status: 409 };
-    case 'P2003':
-      return { type: 'https://rms.example/errors/conflict', title: 'Conflict', status: 409 };
-    case 'P2034':
-      return { type: 'https://rms.example/errors/conflict', title: 'Conflict', status: 409 };
-    default:
-      return null;
+/**
+ * Postgres unique violation, unwrapped from Drizzle's `DrizzleQueryError`.
+ * Same idiom as `floor.service.ts`; Prisma error codes no longer exist.
+ */
+function isUniqueViolation(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && typeof current === 'object' && current !== null; depth += 1) {
+    if ((current as { code?: unknown }).code === '23505') return true;
+    current = (current as { cause?: unknown }).cause;
   }
+  return false;
 }
 
 export function problemHandler(error: unknown, c: Context): Response {
@@ -78,9 +63,16 @@ function toProblem(error: unknown, c: Context): ProblemBody {
       undefined,
     );
   }
-  if (isPrismaKnownError(error)) {
-    const mapped = prismaProblem(error.code as string);
-    if (mapped) return decorate(mapped, c, undefined);
+  if (isUniqueViolation(error)) {
+    return decorate(
+      {
+        type: 'https://rms.example/errors/conflict',
+        title: 'Conflict',
+        status: 409,
+      },
+      c,
+      undefined,
+    );
   }
   return decorate(
     {

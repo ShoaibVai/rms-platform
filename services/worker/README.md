@@ -20,7 +20,7 @@ malformed deliveries go to `rms:events:dlq` with `reason`, `consumer`, `stream_i
 stall a group. The relay holds a Postgres advisory lock (`rms:outbox:relay`) so extra
 replicas become standbys rather than duplicate publishers.
 
-Database access is **Drizzle** (`@rms/db/drizzle`), not Prisma. Every tenant write runs
+Database access is **Drizzle** (`@rms/db/drizzle`). Every tenant write runs
 inside `withBranchTenant`, and the relay keeps a direct `pg` connection for
 `LISTEN`/advisory locks (transaction-pooling proxies would break `LISTEN`).
 

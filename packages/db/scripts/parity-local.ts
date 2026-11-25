@@ -4,7 +4,7 @@
  * CI provisions rms_sql/rms_prisma itself; locally `pnpm db:parity` needs both
  * URLs, which made the documented Phase 1 gate impossible to run from `.env`.
  * This orchestrator creates `<db>_parity_sql` / `<db>_parity_prisma`, applies
- * `docs/data/schema.sql` to one and the Prisma migrations to the other, then
+ * `docs/data/schema.sql` to one and the Drizzle migrations to the other, then
  * diffs them. The databases are left in place for inspection and dropped on the
  * next run.
  *

@@ -11,7 +11,7 @@ import type { Socket } from 'socket.io-client';
 
 /**
  * Stage 4 slice: Hono owns health, QR bootstrap and the guest menu read path.
- * Nest remains the DI container for the existing Prisma/RLS services until the
+ * Nest remains the DI container for the existing Drizzle/RLS services until the
  * remaining routers are ported.
  */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');

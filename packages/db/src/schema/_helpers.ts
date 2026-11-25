@@ -18,7 +18,7 @@ export const uuidPk = () =>
 
 export const uuidV7 = () => uuid().default(sql`rms_uuid_v7()`);
 
-/** `timestamptz(6)` matching the Prisma/DDL definitions. */
+/** `timestamptz(6)` matching the DDL definitions. */
 export const timestamptz = (name: string) => timestamp(name, { withTimezone: true, precision: 6 });
 
 export const createdAt = () => timestamptz('created_at').notNull().defaultNow();

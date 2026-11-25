@@ -9,18 +9,17 @@ import { currentRequestContext } from './request-context.js';
 import { ProblemException } from './problems.js';
 import type { ProblemBody } from './problems.js';
 
-interface PrismaLikeError {
-  code?: unknown;
-  meta?: unknown;
-}
-
-function isPrismaKnownError(error: unknown): error is PrismaLikeError {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    typeof (error as { code?: unknown }).code === 'string' &&
-    (error as { code: string }).code.startsWith('P')
-  );
+/**
+ * Postgres unique violation, unwrapped from Drizzle's `DrizzleQueryError`.
+ * Same idiom as `floor.service.ts`; Prisma error codes no longer exist.
+ */
+function isUniqueViolation(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && typeof current === 'object' && current !== null; depth += 1) {
+    if ((current as { code?: unknown }).code === '23505') return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 function zodIssues(error: ZodError): unknown[] {
@@ -32,8 +31,8 @@ function zodIssues(error: ZodError): unknown[] {
 }
 
 /**
- * Single exit point for every error: converts domain/HTTP/Prisma/Zod failures into
- * RFC 9457 `application/problem+json` (AGENTS §6).
+ * Single exit point for every error: converts domain/HTTP/Zod/Postgres failures
+ * into RFC 9457 `application/problem+json` (AGENTS §6).
  */
 @Injectable()
 export class ProblemDetailsFilter implements ExceptionFilter {
@@ -103,9 +102,16 @@ export class ProblemDetailsFilter implements ExceptionFilter {
       );
     }
 
-    if (isPrismaKnownError(error)) {
-      const mapped = this.mapPrisma(error.code as string);
-      if (mapped) return this.decorate(mapped, request);
+    if (isUniqueViolation(error)) {
+      return this.decorate(
+        {
+          type: 'https://rms.example/errors/conflict',
+          title: 'Conflict',
+          status: 409,
+          detail: 'A record with the same unique key already exists.',
+        },
+        request,
+      );
     }
 
     return this.decorate(
@@ -118,41 +124,6 @@ export class ProblemDetailsFilter implements ExceptionFilter {
       },
       request,
     );
-  }
-
-  private mapPrisma(code: string): ProblemBody | null {
-    switch (code) {
-      case 'P2025':
-        return {
-          type: 'https://rms.example/errors/not-found',
-          title: 'Not found',
-          status: 404,
-          detail: 'The requested record does not exist.',
-        };
-      case 'P2002':
-        return {
-          type: 'https://rms.example/errors/conflict',
-          title: 'Conflict',
-          status: 409,
-          detail: 'A record with the same unique key already exists.',
-        };
-      case 'P2003':
-        return {
-          type: 'https://rms.example/errors/conflict',
-          title: 'Conflict',
-          status: 409,
-          detail: 'The record is referenced by other data.',
-        };
-      case 'P2034':
-        return {
-          type: 'https://rms.example/errors/conflict',
-          title: 'Conflict',
-          status: 409,
-          detail: 'The transaction conflicted with a concurrent write; retry.',
-        };
-      default:
-        return null;
-    }
   }
 
   private decorate(problem: ProblemBody, request: Request): ProblemBody {

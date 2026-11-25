@@ -26,10 +26,10 @@ services/api/src/
 
 Conventions:
 
-- Controller → guard (JWT/permission + branch scope) → service (tx: domain + outbox) → Prisma.
+- Controller → guard (JWT/permission + branch scope) → service (tx: domain + outbox) → Drizzle.
 - Every mutation writes `outbox_events` in-transaction (ADR-003).
 - `events/` owns all Socket.IO namespaces; other modules never emit sockets directly.
-- CI architecture lint: module import graph acyclic; no Prisma model imported across module boundaries.
+- CI architecture lint: module import graph acyclic; no table imported across module boundaries.
 
 ## Implemented in Phase 2
 

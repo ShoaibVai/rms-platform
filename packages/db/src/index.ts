@@ -1,8 +1,8 @@
 /**
- * Legacy package root.
+ * Package root.
  *
- * Existing Nest/Prisma services still import `@rms/db`. New Drizzle code must
- * import `@rms/db/drizzle`. The root is switched to Drizzle in the API stage,
- * at which point this file is deleted.
+ * Prisma is removed: the Drizzle client, schema, tenant helpers and money
+ * utilities are the only database surface (ADR-011). Import `@rms/db/drizzle`
+ * in new code; this root re-export is kept for package parity only.
  */
-export * from './prisma.js';
+export * from './drizzle.js';

@@ -20,7 +20,6 @@
     "@nestjs/platform-express": "^10.4.15",
     "@nestjs/platform-socket.io": "^10.4.22",
     "@nestjs/websockets": "^10.4.22",
-    "@prisma/client": "^6.2.1",
     "@rms/db": "workspace:*",
     "@rms/shared-types": "workspace:*",
     "@socket.io/redis-adapter": "^8.3.0",

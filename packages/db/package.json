@@ -39,11 +39,10 @@
     "db:parity": "tsx scripts/parity.ts",
     "db:parity:local": "tsx scripts/parity-local.ts",
     "db:apply-sql": "tsx scripts/apply-sql.ts",
-    "build": "prisma generate && tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@prisma/client": "^6.2.1",
     "@rms/shared-types": "workspace:*",
     "argon2": "^0.41.1",
     "decimal.js": "10.6.0",
@@ -55,7 +54,6 @@
   "devDependencies": {
     "@types/pg": "^8.15.5",
     "drizzle-kit": "0.31.11",
-    "prisma": "^6.2.1",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3"
   }

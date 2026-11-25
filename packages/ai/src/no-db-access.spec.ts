@@ -21,7 +21,7 @@ describe('@rms/ai is database-free', () => {
       .filter((file) => file.endsWith('.ts') && !file.endsWith('no-db-access.spec.ts'))
       .filter((file) => {
         const content = readFileSync(file, 'utf8');
-        return /@rms\/db|@prisma\/client|drizzle-orm|from ['"]pg['"]|DATABASE_URL/.test(content);
+        return /@rms\/db|drizzle-orm|from ['"]pg['"]|DATABASE_URL/.test(content);
       });
     expect(offenders).toEqual([]);
   });

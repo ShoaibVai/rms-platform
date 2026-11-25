@@ -15,9 +15,9 @@ services/voice-gateway/src/
 └── menu/            # `item.sold_out` / `item.restored` stream consumer group
 ```
 
-- **No database access.** There is no `@rms/db`, `drizzle-orm`, `pg` or
-  `@prisma/client` dependency/import; `src/no-db-access.spec.ts` fails CI if one
-  is added. All writes go through `api /i/*` (docs/contracts/01-rest-api.md §4).
+- **No database access.** There is no `@rms/db`, `drizzle-orm` or `pg`
+  dependency/import; `src/no-db-access.spec.ts` fails CI if one is added. All
+  writes go through `api /i/*` (docs/contracts/01-rest-api.md §4).
 - **One agent brain.** `@rms/ai` owns the Vercel AI SDK model + tool loop; the
   gateway implements its `AgentToolPort` over `/i`. Adaptive provider choice is
   still per branch via `branches.voice_config.providers`.

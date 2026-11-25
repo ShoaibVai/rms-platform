@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Demo/staging fixture entry point required by the repo docs.
- * The implementation lives in packages/db/scripts/seed.ts (Prisma-typed).
+ * The implementation lives in packages/db/scripts/seed.ts (Drizzle).
  *
  * Run: pnpm db:seed
  * or:  tsx infra/scripts/seed.ts

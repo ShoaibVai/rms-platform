@@ -1,14 +1,17 @@
-# db — Prisma schema, migrations & seed
+# db — Drizzle schema, migrations & seed
 
-Authoritative DDL is [`docs/data/schema.sql`](../../docs/data/schema.sql). This package
-mirrors it 1:1 and adds the operational tooling.
+`packages/db/src/schema/*` is the authoritative schema (ADR-011). RLS policies,
+`SECURITY DEFINER` functions, triggers and grants stay SQL-first in
+`packages/db/drizzle/*.sql`; `docs/data/schema.sql` is a generated reference.
 
 ```
 packages/db/
-├── schema.prisma                 # Prisma mirror (models, relations, indexes)
-├── migrations/
-│   ├── 0001_init/migration.sql   # schema.sql + RLS + functions + grants
-│   └── migration_lock.toml
+├── src/
+│   ├── schema/                   # Drizzle schema (one module per bounded context)
+│   ├── client.ts                 # createDatabase / getDatabase (pg Pool)
+│   ├── drizzle.ts                # public entrypoint (`@rms/db/drizzle`)
+│   └── tenant.ts                 # withTenant (SET LOCAL rms.org_id / rms.branch_ids)
+├── drizzle/                      # generated migrations + RLS/functions (SQL)
 └── scripts/
     ├── apply-sql.ts              # apply schema.sql (parity fixture)
     ├── lint-rls.ts               # every tenant table must have RLS + a policy
@@ -19,8 +22,8 @@ packages/db/
 ## Commands
 
 ```bash
-pnpm db:generate     # prisma generate
-pnpm db:migrate      # prisma migrate deploy (owner role)
+pnpm db:generate     # drizzle-kit generate
+pnpm db:migrate      # apply Drizzle migrations (owner role)
 pnpm db:seed         # idempotent fixture; safe to run twice
 pnpm db:reset        # drop + migrate + seed (dev only)
 pnpm db:lint-rls     # CI gate for ADR-004

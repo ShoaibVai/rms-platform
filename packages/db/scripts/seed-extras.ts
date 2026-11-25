@@ -1,7 +1,6 @@
 /**
- * Stage-1 demo extras for the new Drizzle tables. Safe to run twice.
- * The legacy Prisma seed remains the source of the core fixture until the
- * seed is fully ported; this fills the spec-readiness additions.
+ * Stage-1 demo extras for the Drizzle tables. Safe to run twice.
+ * The core fixture lives in `seed.ts`; this fills the spec-readiness additions.
  */
 import './load-env.js';
 import { eq, sql } from 'drizzle-orm';

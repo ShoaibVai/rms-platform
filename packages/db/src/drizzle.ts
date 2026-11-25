@@ -1,8 +1,8 @@
 /**
- * Drizzle entrypoint (new).
+ * Drizzle entrypoint.
  *
- * Kept as a subpath while the Nest API/worker are still on Prisma. At the end
- * of the migration this becomes the package root and `./prisma` is deleted.
+ * Prisma is gone; this module (also re-exported from the package root) owns the
+ * client, schema, tenant helpers and money utilities (ADR-011).
  */
 export * from './client.js';
 export * from './tenant.js';

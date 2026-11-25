@@ -1,5 +1,5 @@
 /**
- * Schema parity: docs/data/schema.sql (authoritative) vs Prisma migrations.
+ * Schema parity: docs/data/schema.sql (generated reference) vs Drizzle migrations.
  * The two databases must expose the same public tables, columns, constraints
  * and indexes. Run against two throwaway databases:
  *

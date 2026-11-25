@@ -1,7 +1,7 @@
 /**
  * Baseline smoke gate: apply all Drizzle migrations to a disposable database
  * and assert the schema functions/RLS exist. This is the safe replacement for
- * "schema.sql vs Prisma" parity during the cutover.
+ * "schema.sql vs Drizzle" parity during the cutover.
  */
 import './load-env.js';
 import { spawnSync } from 'node:child_process';
