@@ -46,6 +46,8 @@ export const voiceEnvSchema = z.object({
   PIPER_URL: optionalUrl,
 
   VOICE_MENU_GROUP: z.string().default('voice-gateway-menu'),
+  /** ADR-013 §4: independent group so cart pushes never block menu 86s. */
+  VOICE_CART_GROUP: z.string().default('voice-gateway-cart'),
   VOICE_MAX_ACTIVE_SECONDS: z.coerce.number().int().positive().default(1_800),
   FAKE_STT_TEXT: z.string().default('I would like two chicken biryani'),
   FAKE_STT_CONFIDENCE: z.coerce.number().min(0).max(1).default(0.92),

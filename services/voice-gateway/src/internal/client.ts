@@ -223,17 +223,16 @@ export class InternalClient {
     });
   }
 
-  checkout(input: {
-    guestSessionId: string;
-    items: Array<{ menu_item_id: string; qty: number; modifier_ids?: string[]; notes?: string }>;
-    allergyFlags: string[];
-  }): Promise<CartCheckoutResponse> {
+  /**
+   * ADR-013 §5: the api reads the durable draft, so the gateway only sends the
+   * version it last applied. A stale version is a `409 stale-cart`.
+   */
+  checkout(input: { guestSessionId: string; cartVersion: number }): Promise<CartCheckoutResponse> {
     return this.request(cartCheckoutResponseSchema, '/cart/checkout', {
       method: 'POST',
       body: {
         guest_session_id: input.guestSessionId,
-        items: input.items,
-        allergy_flags: input.allergyFlags,
+        cart_version: input.cartVersion,
       },
     });
   }

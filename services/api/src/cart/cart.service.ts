@@ -223,7 +223,10 @@ export class CartService {
    * dropping a tapped line; ordering's facade writes the order on this same
    * transaction, so the conversion is atomic.
    */
-  async checkout(scope: CartScope, input: { cart_version: number }): Promise<CartCheckoutResult> {
+  async checkout(
+    scope: CartScope,
+    input: { cart_version: number; channel?: 'qr' | 'voice' },
+  ): Promise<CartCheckoutResult> {
     return this.tenant.drizzleTransactionFor(this.tenantOf(scope), async (tx) => {
       const draft = await this.loadDraft(tx, scope, { forUpdate: true });
       if (!draft) throw notFound('Cart is empty');
@@ -252,7 +255,7 @@ export class CartService {
         branchId: scope.branchId,
         guestSessionId: scope.guestSessionId,
         tableId: draft.tableId ?? scope.tableId,
-        channel: 'qr',
+        channel: input.channel ?? 'qr',
         dto: {
           items: lines.map((line) => ({
             line_id: line.line_id,

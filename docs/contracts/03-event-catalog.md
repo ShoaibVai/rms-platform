@@ -16,7 +16,7 @@ flowchart LR
 ```
 
 - **Atomicity**: the outbox row is written in the same DB transaction as the domain change — no dual-write anomalies (ADR-003).
-- **Delivery**: at-least-once; consumers dedupe by `(event_type, aggregate_id, seq)`.
+- **Delivery**: at-least-once; consumers dedupe by the outbox event `id` (`outbox_events.id`, the Redis Stream id).
 - **Naming**: `{aggregate}.{action}` past tense, snake_case.
 - **Envelope**: see realtime doc §2 (`id`, `type`, `branch_id`, `occurred_at`, `payload`).
 - Versioning: breaking payload change ⇒ new event type suffix `_v2`; consumers support both for one release.
@@ -134,7 +134,7 @@ and `version` is the optimistic-concurrency token checkout echoes back.
 | loyalty | `worker-loyalty` | `order.closed`; `(account, order, reason)` makes replay a no-op |
 | reports | `worker-reports` | daily Redis rollups (batch path) |
 | voice menu | `voice-gateway-menu` | only `item.sold_out` / `item.restored`; no DB |
-| voice cart | `voice-gateway-cart` | only `cart.updated`; pushes `cart.delta` to the active session (ADR-013). Group defined; the consumer is not built yet. |
+| voice cart | `voice-gateway-cart` | only `cart.updated`; pushes `cart.delta` to the active session and drops versions the socket already applied (ADR-013 §3/§4). |
 
 Voice funnel events are produced by `voice-gateway` but written by `api` through
 `/i/voice/sessions/{id}/events` (the gateway has no DB access). Every consumer dedupes by

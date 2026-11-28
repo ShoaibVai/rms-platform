@@ -1,7 +1,8 @@
 # Postgres bootstrap (dev / on-prem)
 
 The base compose file no longer applies `docs/data/schema.sql` on first boot. Schema is
-versioned through Prisma migrations so every environment follows the same path.
+versioned through Drizzle migrations (`packages/db/drizzle/*.sql`) so every environment
+follows the same path (ADR-011).
 
 ## Roles
 

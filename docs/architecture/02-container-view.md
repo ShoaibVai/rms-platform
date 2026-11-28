@@ -5,14 +5,14 @@
 | Layer | Choice | Rationale (ADR) |
 |---|---|---|
 | Language | TypeScript end-to-end | One language, shared types between API, workers, frontends, voice gateway |
-| API | NestJS 10 (modular monolith) | ADR-001 |
+| API | Hono 4 (modular monolith) | ADR-001, ADR-010 |
 | Realtime | Socket.IO + Redis adapter | ADR-002 |
 | Events | Transactional outbox → Redis Streams | ADR-003 |
-| DB | PostgreSQL 16 + Prisma | ACID, RLS tenancy (ADR-004) |
-| Cache/queue | Redis 7 (BullMQ + pub/sub) | |
+| DB | PostgreSQL 16 + Drizzle ORM | ACID, RLS tenancy (ADR-004, ADR-011) |
+| Cache/queue | Redis 7 (Streams + pub/sub; BullMQ not used) | |
 | Frontends | React 18 + Vite PWAs (Workbox) | ADR-006 |
-| Voice | Node voice-gateway; managed STT/TTS behind adapters | ADR-005 |
-| Payments | Adapter per provider, tokenized only | ADR-007 |
+| Voice | Node voice-gateway; managed STT/TTS behind adapters | ADR-005, ADR-012 |
+| Payments | Merchant-owned payment QR; Stripe/Razorpay adapters disabled | ADR-007, ADR-009 |
 
 ## 2. Container diagram
 
@@ -30,14 +30,14 @@ flowchart TB
     end
 
     subgraph core["Application Tier (private)"]
-        API["api — NestJS modular monolith\nREST + Socket.IO · auth/RBAC · orders ·\nmenu · inventory · CRM · reports"]
-        WRK["worker — BullMQ consumers\nKOT/receipt printing (ESC/POS) ·\nemail/SMS/WhatsApp · report builds ·\nloyalty accrual · outbox publisher"]
+        API["api — Hono modular monolith\nREST + Socket.IO · auth/RBAC · orders ·\nmenu · inventory · CRM · reports"]
+        WRK["worker — Redis Stream consumers\nKOT/receipt printing (ESC/POS) ·\nemail/SMS/WhatsApp · report builds ·\nloyalty accrual · outbox relay"]
         VG["voice-gateway — Node.js\nWS audio streaming · STT adapter ·\nLLM tool-calling agent · TTS adapter ·\nconversation state machine (Redis)"]
     end
 
     subgraph data["Data Tier"]
         PG[("PostgreSQL 16\noperational data + outbox + audit")]
-        RD[("Redis 7\nBullMQ queues · Redis Streams ·\nsocket fan-out · session state")]
+        RD[("Redis 7\nRedis Streams · socket fan-out ·\nsession state · rate limits")]
         OS[("Object Storage (MinIO/S3)\nmenu images · receipt PDFs ·\nvoice session artifacts")]
     end
 
@@ -84,7 +84,7 @@ Solid arrows = request/response; double arrows = persistent streaming connection
 | **Staff App PWA** | SCR-03/04 staff mode: one-tap fire, mobile order taking, tableside void/comp with manager approval | OPS-01, 04, 05 |
 | **KDS App** | SCR-08/09: ticket cards with aging color, station tabs, bump, expo consolidation, offline banner | OPS-02, 03, 07, 09, TEC-01 |
 | **Admin Web** | SCR-10…17: dashboard, menu/QR builder, floor plan, inventory/recipes, scheduling, CRM, reports, RBAC | MGT-01…18 |
-| **api (NestJS)** | Domain logic, REST, Socket.IO namespaces, outbox writes, RBAC enforcement, gateway adapters | TEC-03, 08, 09 |
+| **api (Hono)** | Domain logic, REST, Socket.IO namespaces, outbox writes, RBAC enforcement, gateway adapters | TEC-03, 08, 09 |
 | **worker** | Async side effects: printing (OPS-09/TEC-04), messaging (MGT-15), reports (MGT-09/17), loyalty (MGT-12), outbox relay (TEC-08) | |
 | **voice-gateway** | TEC-07 pipeline, CUS-11…14, CUS-02 interruption handling (UI-18), MGT-18 session capture | |
 | **PostgreSQL** | System of record; outbox table guarantees event/DB atomicity | |
@@ -95,9 +95,9 @@ Solid arrows = request/response; double arrows = persistent streaming connection
 1. **Guest places order (tap)** — Guest PWA → `api` REST (idempotency key) → Postgres tx: order rows + `outbox_events` row → commit → worker relays to Redis Stream → consumers fan out: Socket.IO `order.placed` to `kds:{branch}` rooms, KOT print job, inventory deduction.
 2. **86 an item** — KDS/admin marks sold out → `api` updates `branch_menu_overrides` + outbox `item.sold_out` → socket broadcast to `menu:{branch}` room (Guest PWA live badge UI-17) and to active voice sessions (agent interrupts with alternatives, UI-18).
 3. **Voice order** — Guest PWA ⇄ voice-gateway WSS: PCM up → STT → LLM tool calls (`add_item`, `set_modifier`…) → tool execution via `api` internal REST (service token) → same domain events → live cart/menu sync back to the PWA over the guest's socket room.
-4. **Payment** — Guest PWA → `api` `pay/init` → gateway checkout session; gateway → webhook → `api` verifies signature → `payment.captured` event → receipt PDF job (worker) → emailed receipt + one-tap review link (CUS-05).
+4. **Payment** — Guest PWA shows the branch's merchant payment QR → the guest claims a share (equal split, tip) → `api` records the claim → staff confirms in the staff app → `payment.captured` → receipt + one-tap review link (CUS-05). Stripe/Razorpay webhook routes remain for compatibility; their adapters are disabled stubs (ADR-009).
 5. **Offline branch** — WAN down: PWAs switch to service-worker-cached menu + IndexedDB outbox; KDS keeps serving from local state; on reconnect, queued mutations replay with idempotency keys (ADR-006).
 
 ## 5. What is deliberately NOT split into microservices
 
-Orders, menu, inventory, CRM, reservations, reporting all live as NestJS modules in one deployable (ADR-001). Only two processes are split out because their scaling and failure profiles differ: **voice-gateway** (long-lived WS streams, bursty AI latency) and **worker** (blocking I/O: printers, messaging, heavy report queries). See `docs/architecture/03-component-views.md` for the module map.
+Orders, menu, inventory, CRM, reservations, reporting all live as Hono modules in one deployable (ADR-001, ADR-010). Only two processes are split out because their scaling and failure profiles differ: **voice-gateway** (long-lived WS streams, bursty AI latency) and **worker** (blocking I/O: printers, messaging, heavy report queries). See `docs/architecture/03-component-views.md` for the module map.

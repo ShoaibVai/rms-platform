@@ -1,5 +1,3 @@
-import type { OrderLineDto } from '../../ordering/dto/order.dto.js';
-
 export interface CartSessionDto {
   guest_session_id: string;
 }
@@ -21,8 +19,8 @@ export interface CartFiltersDto extends CartSessionDto {
 }
 
 export interface CartCheckoutDto extends CartSessionDto {
-  items: OrderLineDto[];
-  allergy_flags?: string[];
+  /** ADR-013 §5 optimistic-concurrency token; items come from the draft. */
+  cart_version: number;
 }
 
 export interface InternalHumanHelpDto extends CartSessionDto {

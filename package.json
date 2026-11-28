@@ -48,7 +48,6 @@
     "ioredis": "^5.11.1",
     "pg": "^8.13.1",
     "prettier": "^3.4.2",
-    "reflect-metadata": "^0.2.2",
     "socket.io-client": "^4.8.4",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",

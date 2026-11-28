@@ -7,6 +7,7 @@ import { startMetricsServer } from './core/http-server.js';
 import { InternalClient } from './internal/client.js';
 import { VoiceWsServer } from './ws/session-server.js';
 import { MenuEventSubscriber } from './menu/subscriber.js';
+import { CartEventSubscriber } from './cart/subscriber.js';
 
 async function main(): Promise<void> {
   const env = loadVoiceEnv();
@@ -31,6 +32,20 @@ async function main(): Promise<void> {
     },
   );
 
+  const cartSubscriber = new CartEventSubscriber(
+    redis,
+    metrics,
+    logger,
+    {
+      group: env.VOICE_CART_GROUP,
+      consumerName: `voice-cart-${process.pid}`,
+      stream: 'rms:events',
+    },
+    {
+      onCartUpdated: (payload) => wsServer.onCartUpdated(payload),
+    },
+  );
+
   const metricsServer = await startMetricsServer({
     port: env.VOICE_METRICS_PORT,
     metrics,
@@ -40,6 +55,7 @@ async function main(): Promise<void> {
 
   await wsServer.start();
   await menuSubscriber.start();
+  await cartSubscriber.start();
   logger.info(
     {
       wsPort: env.VOICE_WS_PORT,
@@ -56,6 +72,7 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info({ signal }, 'voice-gateway shutting down');
+    await cartSubscriber.stop();
     await menuSubscriber.stop();
     await wsServer.stop();
     await metricsServer.close().catch(() => undefined);

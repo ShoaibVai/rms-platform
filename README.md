@@ -4,15 +4,15 @@ Engineered architecture for the platform specified in **RMS Feature & UI Specifi
 
 > Spec feature IDs (`CUS-*`, `OPS-*`, `MGT-*`, `TEC-*`, `UI-*`, `SCR-*`) are cited throughout so every architectural element traces back to a requirement.
 
-> **Implementation status (2026-11-24):** Phases 1–4 plus the P0/P1 feature completion
-> pass are implemented. A platform migration is in progress per ADR-010…015:
-> Stage 1 (`packages/db`, Drizzle schema/migrations/seed/RLS) is green; the API,
-> worker, voice gateway and PWAs remain on the pre-migration stack until their
-> stages complete. During this window `@rms/db` is the legacy Prisma surface and
-> `@rms/db/drizzle` is the new Drizzle surface.
+> **Implementation status (2026-11-28):** Phases 1–4 plus the P0/P1 feature completion
+> pass are implemented, and the ADR-010…015 migration is complete: `api` is a Hono
+> modular monolith (no Nest), `packages/db` is Drizzle-only (Prisma removed), the
+> shared agent lives in `packages/ai`, the durable cart and KOT print ledger are
+> Postgres-authoritative, and the guest cart/agent clients derive their types from
+> `AppType` (ADR-015). `/i/cart/checkout` is version-guarded through `CartService`,
+> and the `voice-gateway-cart` consumer pushes `cart.updated` deltas into open voice
+> sessions.
 >
-> Original status: `pnpm verify`, `db:lint-rls`, `db:parity:local`,
-> unit/contract/integration/security and the Playwright smoke (`pnpm test:e2e`) were green.
 > The four PWAs live in `apps/*`; the shared component/protocol layer in
 > `packages/ui-kit`. Admin covers dashboard, menu/QR, inventory, recipes,
 > purchasing, floor plan, reservations, reports/insights, CRM/loyalty, reviews,
@@ -27,7 +27,7 @@ Engineered architecture for the platform specified in **RMS Feature & UI Specifi
 - **Real-time backbone**: transactional outbox → Redis Streams → Socket.IO rooms (`kds:{branch}`, `menu:{branch}`, `order:{id}`, …) — 86'd items vanish from menus, tickets age, voice carts mirror taps, all event-driven.
 - **Tenancy**: shared schema, `branch_id` + Postgres RLS; org-level menu catalog with per-branch overrides.
 - **Voice (Phase 3)**: streaming STT → tool-calling LLM → streaming TTS, Redis FSM, server-side cart via `/i`, per-branch persona, < 1.3 s perceived latency budget.
-- **Payments**: gateway-hosted only (Stripe/Razorpay adapters) — SAQ-A, no card data ever stored.
+- **Payments**: merchant-owned payment QR (ADR-009); Stripe/Razorpay adapters are disabled stubs — SAQ-A, no card data ever stored.
 - **Offline-first**: PWAs with IndexedDB outbox + idempotent replay; KDS survives WAN outages.
 
 ## Documentation index
@@ -43,7 +43,7 @@ Engineered architecture for the platform specified in **RMS Feature & UI Specifi
 | [DDL](docs/data/schema.sql)                                           | Complete PostgreSQL 16 schema (~45 tables) incl. RLS                                                                                                                                                                                                            |
 | [REST API](docs/contracts/01-rest-api.md)                             | Guest/staff/admin/internal endpoints + webhook handling                                                                                                                                                                                                         |
 | [Real-time Channels](docs/contracts/02-realtime-channels.md)          | Socket.IO namespaces, rooms, payloads, delivery guarantees                                                                                                                                                                                                      |
-| [Event Catalog](docs/contracts/03-event-catalog.md)                   | 31 domain events: payloads, producers, consumers, idempotency                                                                                                                                                                                                   |
+| [Event Catalog](docs/contracts/03-event-catalog.md)                   | 33 domain events: payloads, producers, consumers, idempotency                                                                                                                                                                                                   |
 | [Security, RBAC & PCI](docs/security/01-security-rbac-pci.md)         | trust zones, auth, RBAC matrix, SAQ-A scope, privacy                                                                                                                                                                                                            |
 | [Capacity & NFR](docs/nfr/01-capacity-nfr.md)                         | SLOs, capacity model, latency budgets, growth triggers                                                                                                                                                                                                          |
 | [ADRs](docs/adr/)                                                     | 001 modular monolith · 002 Socket.IO · 003 outbox eventing · 004 RLS tenancy · 005 voice adapters · 006 offline PWA · 007 payments SAQ-A · 009 merchant QR · 010 Hono · 011 Drizzle · 012 shared AI brain · 013 durable cart · 014 print ledger · 015 RPC types |
@@ -62,7 +62,7 @@ Engineered architecture for the platform specified in **RMS Feature & UI Specifi
 │   └── voice-gateway/    # STT/LLM/TTS pipeline              (ADR-005)
 ├── packages/
 │   ├── shared-types/     # event + DTO contracts (zod)
-│   ├── db/               # Prisma schema & migrations
+│   ├── db/               # Drizzle schema, migrations, seed
 │   └── ui-kit/           # shared components, global UI states
 ├── infra/
 │   ├── nginx/nginx.conf  # TLS, WS upgrade, rate limits

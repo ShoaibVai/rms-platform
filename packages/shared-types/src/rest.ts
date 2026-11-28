@@ -374,8 +374,12 @@ export type ReviewUpdateRequest = z.infer<typeof reviewUpdateRequestSchema>;
 
 export const internalCartCheckoutRequestSchema = z.object({
   guest_session_id: uuidSchema,
-  items: z.array(orderLineInputSchema).min(1),
-  allergy_flags: z.array(z.string()).default([]),
+  /**
+   * ADR-013 §5: the draft version the caller last applied. The server cart is
+   * authoritative, so the item list and allergy flags are read from
+   * `cart_drafts`/`cart_items`, never from the request body.
+   */
+  cart_version: z.number().int().nonnegative(),
 });
 export type InternalCartCheckoutRequest = z.infer<typeof internalCartCheckoutRequestSchema>;
 

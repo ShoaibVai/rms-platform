@@ -298,31 +298,46 @@ describe.skipIf(!enabled)('order flow (Phase 2 exit gate)', () => {
       return pick.id;
     });
 
-    const cart = await api<{ totals: { total: string }; items: unknown[] }>('/i/cart/items', {
-      method: 'POST',
-      token: serviceToken,
-      body: {
-        guest_session_id: sessionId.sid,
-        menu_item_id: item.id,
-        qty: 1,
-        modifier_ids: modifierIds,
+    const cart = await api<{ version: number; totals: { total: string }; items: unknown[] }>(
+      '/i/cart/items',
+      {
+        method: 'POST',
+        token: serviceToken,
+        body: {
+          guest_session_id: sessionId.sid,
+          menu_item_id: item.id,
+          qty: 1,
+          modifier_ids: modifierIds,
+        },
       },
-    });
+    );
     expect(cart.body.items).toHaveLength(1);
     expect(cart.body.totals.total).toMatch(/^\d+\.\d{2}$/);
+    expect(cart.body.version).toBeGreaterThan(0);
+
+    // ADR-013 §5: voice checkout is version-guarded, not a raw item list.
+    // Raw fetch because the local `api` helper throws on non-2xx.
+    const staleResponse = await fetch(`${BASE}/i/cart/checkout`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${serviceToken}` },
+      body: JSON.stringify({
+        guest_session_id: sessionId.sid,
+        cart_version: cart.body.version - 1,
+      }),
+    });
+    const staleBody = (await staleResponse.json()) as { type: string };
+    expect(staleResponse.status).toBe(409);
+    expect(staleBody.type).toContain('stale-cart');
 
     const checkout = await api<{ order: { channel: string; order_no: string } }>(
       '/i/cart/checkout',
       {
         method: 'POST',
         token: serviceToken,
-        body: {
-          guest_session_id: sessionId.sid,
-          items: [{ menu_item_id: item.id, qty: 1, modifier_ids: modifierIds }],
-          allergy_flags: [],
-        },
+        body: { guest_session_id: sessionId.sid, cart_version: cart.body.version },
       },
     );
+    expect(checkout.status).toBe(201);
     expect(checkout.body.order.channel).toBe('voice');
   });
 

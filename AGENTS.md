@@ -2,14 +2,15 @@
 
 Operating guide for humans and AI agents. Read this before changing code.
 
-**Status:** baseline for Phase 1. If an ADR changes, update this file in the same PR.
+**Status:** phases 1–4 implemented; ADR-010…015 migration complete. If an ADR changes,
+update this file in the same PR.
 **Repo root:** `rms-platform/` (the monorepo). All paths below are relative to it.
 
-> **Migration in progress (2026-11-24):** ADR-010…015 move the platform to
-> Hono, Drizzle ORM and a shared Vercel AI SDK agent. Stages 0–3 are green and
-> `packages/db` is Drizzle-only: Prisma has been removed, so `@rms/db` and
-> `@rms/db/drizzle` both resolve to the Drizzle surface. Do not add Prisma
-> models or Nest code; the API has a hand-written composition root
+> **Migration complete (2026-11-28):** ADR-010…015 moved the platform to
+> Hono, Drizzle ORM and a shared Vercel AI SDK agent. `packages/db` is
+> Drizzle-only: Prisma has been removed, so `@rms/db` and `@rms/db/drizzle`
+> both resolve to the Drizzle surface. Do not add Prisma models or Nest code;
+> the API has a hand-written composition root
 > (`services/api/src/hono/container.ts`) and no DI framework.
 
 ---
@@ -334,9 +335,9 @@ Rules:
 
 ### Validation and errors
 
-- REST: zod schemas on the Hono route chain; `class-validator` DTOs remain the
-  service input types. Shared zod schemas are the client/contract mirror and
-  a parity test keeps them aligned.
+- REST: zod schemas on the Hono route chain; the parsed `z.infer` type is the
+  service input type. Shared zod schemas in `@rms/shared-types` are the
+  client/contract mirror and a parity test keeps them aligned.
 - Errors are RFC 9457 `application/problem+json` with `type`, `title`, `status`,
   `detail`, plus extensions. Sold-out = `409` + `suggestions[]`. Guest errors never
   leak another branch. `5xx` carries a support link.
@@ -479,15 +480,24 @@ removed. The pending contract additions (ADR-013…015) shipped: `cart.updated` 
 `sold_out_line_ids` on the sold-out conflict, the reprint print-job ledger
 (`print_job_id`, `GET /a/branches/:id/print-jobs`) and `/i/cart*` delegating to the
 same durable cart. `worker-kot-print` also consumes `print.requested` and drives the
-job `queued → printed/partial/failed` (including reprints); `voice-gateway-cart` is
-a documented group with no consumer yet.
+job `queued → printed/partial/failed` (including reprints); `voice-gateway-cart`
+consumes `cart.updated` and pushes `cart.delta` to the matching open session
+(`services/voice-gateway/src/cart/subscriber.ts`). `/i/cart/checkout` takes only
+`cart_version` and runs through `CartService.checkout`, so voice checkout is
+version-guarded and converts the draft atomically.
 `dist/hono/main.js` is the only API entrypoint and owns live fan-out
 (`HONO_SOCKET_EMITTER` defaults to `true`). There is no Nest code anywhere:
 no modules, controllers, guards, decorators or DI container.
 `hono/container.ts` is a hand-written composition root that constructs every
 service with `new` in dependency order, starts the outbox relay and socket
 emitter, and stops them (plus Redis and the Drizzle pool) in `close()`.
-Stage 5 (PWA alignment) is not started.
+Stage 5 (PWA alignment) is complete for the migration scope: guest-web uses the
+durable cart, agent quick replies and the print ledger; the Dexie outbox remains
+the mutation transport; and `ApiClient` request/response types are derived from
+`AppType` (`packages/ui-kit/src/guest-cart.ts`, ADR-015 §3). Remaining gaps are
+outside ADR-010…015: ADR-006 IndexedDB read mirrors (menu/floor/tickets), the
+staff-app local order builder (`/s/orders`), and branch-scope hardening
+(`branch_ids[0]` in KDS).
 
 ---
 

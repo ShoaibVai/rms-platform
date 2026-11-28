@@ -61,7 +61,7 @@ Permission keys follow `{module}.{action}`; roles map to keys via `role_permissi
 | reports.view (org) / payroll | | | | | ✔ | ✔ |
 | rbac.manage / branches.manage | | | | | ✔ | ✔ |
 
-Enforcement layers: (1) NestJS guard on every route; (2) Postgres RLS on every tenant table (ADR-004) — a forged token with inflated claims still cannot read another branch; (3) audit log on every mutation with before/after diff.
+Enforcement layers: (1) Hono route middleware on every route (JWT/RBAC + branch scope + zod validator, ADR-010); (2) Postgres RLS on every tenant table (ADR-004) — a forged token with inflated claims still cannot read another branch; (3) audit log on every mutation with before/after diff.
 
 ## 4. PCI-DSS scope reduction (ADR-007)
 
@@ -80,8 +80,8 @@ Enforcement layers: (1) NestJS guard on every route; (2) Postgres RLS on every t
 
 ## 6. Application security controls (OWASP ASVS L2)
 
-- Input validation: class-validator DTOs on every route; JSONB payloads schema-checked (zod) in worker consumers.
-- SQL injection: Prisma parameterized only; no raw string interpolation.
+- Input validation: zod schemas on every Hono route chain; JSONB payloads schema-checked (zod) in worker consumers.
+- SQL injection: Drizzle parameterized queries only; no raw string interpolation.
 - XSS: React escaping by default; menu i18n strings sanitized on admin input; CSP `default-src 'self'` + allowed provider frames (gateway checkout).
 - CSRF: token-in-header pattern for cookie-less SPA + SameSite=Strict for admin cookies.
 - SSRF: egress allow-list; webhook URLs never derived from user input.

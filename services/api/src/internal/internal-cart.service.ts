@@ -2,7 +2,7 @@ import { Redis } from 'ioredis';
 import { sql } from '@rms/db/drizzle';
 import { z } from 'zod';
 import { CartService } from '../cart/cart.service.js';
-import type { CartScope } from '../cart/cart.service.js';
+import type { CartCheckoutResult, CartScope } from '../cart/cart.service.js';
 import { OrderingService } from '../ordering/ordering.service.js';
 import { MenuService } from '../menu/menu.service.js';
 import { TenantService } from '../platform/tenant.service.js';
@@ -146,23 +146,23 @@ export class InternalCartService {
     });
   }
 
-  async checkout(dto: CartCheckoutDto): Promise<Record<string, unknown>> {
-    const session = await this.resolveSession(dto.guest_session_id);
-    const order = await this.ordering.createGuestOrder({
-      orgId: session.orgId,
-      branchId: session.branchId,
-      guestSessionId: session.sessionId,
-      tableId: session.tableId,
+  /**
+   * ADR-013 §5: voice checkout goes through `CartService.checkout` exactly like
+   * the guest tap. The draft version is the guard, the items come from Postgres,
+   * and the draft is marked `converted` in the same transaction as the order.
+   * Previously this called `ordering.createGuestOrder` directly, which skipped
+   * both the version check and the conversion.
+   */
+  async checkout(dto: CartCheckoutDto): Promise<CartCheckoutResult> {
+    const scope = await this.scopeFor(dto.guest_session_id);
+    const result = await this.cart.checkout(scope, {
+      cart_version: dto.cart_version,
       channel: 'voice',
-      dto: {
-        items: dto.items,
-        allergy_flags: dto.allergy_flags ?? [],
-      },
     });
 
     // Drain any pre-ADR-013 Redis draft for this session; Postgres is the truth.
-    await this.redis.del(this.cartKey(session.sessionId));
-    return order;
+    await this.redis.del(this.cartKey(scope.guestSessionId));
+    return result;
   }
 
   private async scopeFor(sessionId: string): Promise<CartScope> {

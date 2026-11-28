@@ -4,8 +4,7 @@ packages:
   - 'packages/*'
 
 allowBuilds:
-  '@nestjs/core': true
-  # Optional peers of drizzle-orm; RMS never uses them and never builds them.
+  # Optional peers of drizzle-orm; RMS uses Drizzle only and never builds them.
   '@prisma/client': false
   '@prisma/engines': false
   argon2: true

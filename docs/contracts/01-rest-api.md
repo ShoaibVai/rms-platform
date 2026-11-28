@@ -169,9 +169,11 @@ Used by the voice agent's tools and workers (see voice doc §3.2): `POST /i/cart
 
 Since ADR-013 those cart endpoints delegate to the same durable `CartService` as
 `/g/cart*`: Postgres is authoritative, the voice tool and the guest tap write one
-`cart_items` row set, and both emit `cart.updated`. `/i/cart/checkout` still takes an
-explicit item list (the gateway composes it from `GET /i/cart`) and creates the order
-with channel `voice`; the durable draft stays the read model for the agent.
+`cart_items` row set, and both emit `cart.updated`. `/i/cart/checkout` takes only
+`{ "guest_session_id": "uuid", "cart_version": 3 }`: items and allergy flags are
+read from the durable draft, a stale version returns `409 stale-cart` with the
+current snapshot, and the draft is marked `converted` in the same transaction as
+the `channel: "voice"` order.
 
 Voice-gateway session bridge (ADR-005). The gateway has no database access, so every
 `voice_sessions` / `voice_turns` write and every funnel event goes through these

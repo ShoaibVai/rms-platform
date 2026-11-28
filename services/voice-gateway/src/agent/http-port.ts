@@ -44,8 +44,6 @@ function toBrowseItem(item: RawMenuItem): AgentBrowseResult['items'][number] | n
  * service token and never touches the database (ADR-005/ADR-012).
  */
 export class HttpAgentToolPort implements AgentToolPort {
-  private allergyFlags: string[] = [];
-
   constructor(
     private readonly client: InternalClient,
     private readonly guestSessionId: string,
@@ -97,7 +95,6 @@ export class HttpAgentToolPort implements AgentToolPort {
   }
 
   async setDietaryAllergies(input: { allergens: string[] }): Promise<Cart> {
-    this.allergyFlags = input.allergens;
     await this.client.setFilters(this.guestSessionId, { allergens: input.allergens });
     return this.client.getCart(this.guestSessionId);
   }
@@ -107,13 +104,7 @@ export class HttpAgentToolPort implements AgentToolPort {
     if (cart.items.length === 0) throw new Error('cart_empty');
     return this.client.checkout({
       guestSessionId: this.guestSessionId,
-      items: cart.items.map((item) => ({
-        menu_item_id: item.menu_item_id,
-        qty: item.qty,
-        modifier_ids: item.modifiers.map((modifier) => modifier.id),
-        ...(item.notes ? { notes: item.notes } : {}),
-      })),
-      allergyFlags: this.allergyFlags,
+      cartVersion: cart.version,
     });
   }
 

@@ -73,8 +73,8 @@ const orderLineSchema = z.object({
 });
 const cartCheckoutSchema = z.object({
   guest_session_id: z.string().uuid(),
-  items: z.array(orderLineSchema).min(1),
-  allergy_flags: z.array(z.string()).optional(),
+  // ADR-013 §5: items and allergy flags are read from the durable draft.
+  cart_version: z.number().int().min(0),
 });
 const humanHelpSchema = z.object({
   guest_session_id: z.string().uuid(),
@@ -1853,8 +1853,7 @@ export function createHonoApp(container: HonoContainer) {
         return c.json(
           await container.internalCart.checkout({
             guest_session_id: body.guest_session_id,
-            items: body.items,
-            allergy_flags: body.allergy_flags,
+            cart_version: body.cart_version,
           }),
           201,
         );

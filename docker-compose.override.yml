@@ -1,4 +1,4 @@
-# Local development overrides — publishes data services for host-side Prisma/tests.
+# Local development overrides — publishes data services for host-side Drizzle/tests.
 # The base docker-compose.yml stays production-shaped (no published ports).
 services:
   postgres:

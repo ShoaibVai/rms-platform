@@ -5,6 +5,7 @@ import type { Logger } from 'pino';
 import {
   VOICE_SAMPLE_RATE_HZ,
   voiceClientFrameSchema,
+  type CartUpdatedPayload,
   type VoiceMenuContextItem,
   type VoiceServerFrame,
   type VoiceSessionBootstrapResponse,
@@ -32,6 +33,8 @@ interface Runtime {
   lastPartial: string;
   turnFinalized: boolean;
   finalTimer: NodeJS.Timeout | null;
+  /** Highest cart version pushed on this socket (ADR-013 §3). */
+  lastCartVersion: number;
   closed: boolean;
 }
 
@@ -49,6 +52,8 @@ export class VoiceWsServer {
   private heartbeat: NodeJS.Timeout | null = null;
   private readonly sessions = new Map<string, Runtime>();
   private readonly byBranch = new Map<string, Set<Runtime>>();
+  /** ADR-013 §4: `cart.updated` is routed by guest session, not branch. */
+  private readonly byGuestSession = new Map<string, Runtime>();
 
   constructor(
     private readonly env: VoiceEnv,
@@ -122,6 +127,23 @@ export class VoiceWsServer {
       this.refreshMenu(runtime);
     }
     this.metrics.inc('rms_voice_menu_pushes_total', { type: 'restored' });
+  }
+
+  /**
+   * Cart stream hook (ADR-013 §4): a tap on the guest PWA updates the durable
+   * draft and emits `cart.updated`; this pushes the same snapshot to the open
+   * voice socket as `cart.delta`. Stale versions are dropped, mirroring the
+   * client rule in ADR-013 §3.
+   */
+  onCartUpdated(payload: CartUpdatedPayload): void {
+    const runtime = this.byGuestSession.get(payload.guest_session_id);
+    if (!runtime) return;
+    if (payload.version <= runtime.lastCartVersion) {
+      this.metrics.inc('rms_voice_cart_updates_total', { type: 'stale' });
+      return;
+    }
+    runtime.lastCartVersion = payload.version;
+    send(runtime.ws, { type: 'cart.delta', cart: payload });
   }
 
   private refreshMenu(runtime: Runtime): void {
@@ -211,7 +233,15 @@ export class VoiceWsServer {
         snapshot,
         model,
         reporter,
-        send: (frame) => send(ws, frame),
+        send: (frame) => {
+          if (frame.type === 'cart.delta') {
+            const cart = frame.cart as { version?: unknown } | null;
+            if (typeof cart?.version === 'number') {
+              runtime.lastCartVersion = Math.max(runtime.lastCartVersion, cart.version);
+            }
+          }
+          send(ws, frame);
+        },
         logger: this.logger,
         metrics: this.metrics,
       });
@@ -228,9 +258,11 @@ export class VoiceWsServer {
         lastPartial: '',
         turnFinalized: false,
         finalTimer: null,
+        lastCartVersion: 0,
         closed: false,
       };
       this.sessions.set(session.session_id, runtime);
+      this.byGuestSession.set(session.guest_session_id, runtime);
       const branchSet = this.byBranch.get(session.branch_id) ?? new Set<Runtime>();
       branchSet.add(runtime);
       this.byBranch.set(session.branch_id, branchSet);
@@ -442,6 +474,9 @@ export class VoiceWsServer {
     runtime.closed = true;
     if (runtime.finalTimer) clearTimeout(runtime.finalTimer);
     this.sessions.delete(runtime.session.session_id);
+    if (this.byGuestSession.get(runtime.session.guest_session_id) === runtime) {
+      this.byGuestSession.delete(runtime.session.guest_session_id);
+    }
     const branchSet = this.byBranch.get(runtime.session.branch_id);
     branchSet?.delete(runtime);
     if (branchSet && branchSet.size === 0) this.byBranch.delete(runtime.session.branch_id);

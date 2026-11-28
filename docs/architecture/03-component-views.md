@@ -1,14 +1,14 @@
 # 03 — Component Views (C4 Level 3)
 
-## 1. `api` — NestJS module map
+## 1. `api` — Hono module map
 
-One deployable, 16 bounded-context modules. Modules communicate **only** through application services and the outbox — no cross-module DB writes. Every module owning data exposes a `*.service.ts` facade; a module can later be extracted into its own service without changing contracts (ADR-001 exit strategy).
+One deployable, one directory per bounded context (see AGENTS.md §5A). Modules communicate **only** through application services and the outbox — no cross-module DB writes. Every module owning data exposes a `*.service.ts` facade; a module can later be extracted into its own service without changing contracts (ADR-001 exit strategy).
 
 ```mermaid
 flowchart TB
-    subgraph api["api — NestJS"]
+    subgraph api["api — Hono"]
         direction TB
-        AUTH["auth\nJWT issue/refresh · RBAC guard ·\nguest table-token guard"]
+        AUTH["auth\nJWT issue/refresh · RBAC middleware ·\nguest table-token middleware"]
         TEN["tenancy\norgs · branches · branch scoping\n· menu overrides scope"]
         MENU["menu\ncategories · items · modifiers ·\nbranch overrides · 86-ing"]
         QR["qr\nper-table tokens · QR PNG/SVG\n· session bootstrap"]
@@ -40,14 +40,14 @@ flowchart TB
 
 ### Order of a request (vertical slice example)
 
-`Controller → guard (JWT/RBAC + branch scope) → service (tx: domain tables + outbox) → repository (Prisma) → UoW commit`. Cross-module effects (e.g., sale → inventory deduction) are **eventual**: `order.placed` event → worker executes deduction with `+qty` accounting, so kitchen is never blocked by stock math.
+`Hono route → middleware (JWT/RBAC + branch scope + zod validator) → service (tx: domain tables + outbox) → Drizzle → commit`. Cross-module effects (e.g., sale → inventory deduction) are **eventual**: `order.placed` event → worker executes deduction with `+qty` accounting, so kitchen is never blocked by stock math.
 
 ## 2. Ordering + KDS component view
 
 ```mermaid
 flowchart LR
     subgraph guest["Guest PWA"]
-        CART["Cart (local state)\n+ IndexedDB outbox"]
+        CART["Durable cart (Postgres)\n+ optimistic overlay\n+ IndexedDB outbox"]
         MENUV["Menu view\n(live via menu:branch room)"]
     end
     subgraph api["api"]
