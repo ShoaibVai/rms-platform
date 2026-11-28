@@ -10,10 +10,10 @@
   },
   "scripts": {
     "build": "pnpm -r --if-present run build",
-    "lint": "eslint .",
+    "lint": "node --max-old-space-size=4096 ./node_modules/eslint/bin/eslint.js .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "typecheck": "tsc -p tsconfig.json --noEmit && pnpm -r --if-present run typecheck",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tests/e2e/tsconfig.json --noEmit && pnpm -r --if-present run typecheck",
     "test": "vitest run packages services tests/contract",
     "test:contract": "vitest run tests/contract",
     "test:integration": "vitest run tests/integration --no-file-parallelism",
