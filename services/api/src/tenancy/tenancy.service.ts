@@ -13,8 +13,8 @@ import {
 } from '@rms/db/drizzle';
 import type { Decimal, Transaction } from '@rms/db/drizzle';
 import { conflict, notFound } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
-import { AuditService } from '../audit/audit.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
+import type { AuditService } from '../audit/audit.service.js';
 import type { BranchCreateDto, BranchUpdateDto } from './dto/tenancy.dto.js';
 
 const localeSchema = z.enum(['en', 'bn']);

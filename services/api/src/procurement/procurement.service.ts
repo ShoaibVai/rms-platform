@@ -13,10 +13,10 @@ import {
   sql,
   suppliers,
 } from '@rms/db/drizzle';
-import { AuditService } from '../audit/audit.service.js';
-import { OutboxService } from '../events/outbox.service.js';
+import type { AuditService } from '../audit/audit.service.js';
+import type { OutboxService } from '../events/outbox.service.js';
 import { conflict, notFound } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
 import type {
   CreatePurchaseOrderDto,
   CreateSupplierDto,

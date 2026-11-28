@@ -19,9 +19,9 @@ import {
 } from '@rms/db/drizzle';
 import type { Transaction } from '@rms/db/drizzle';
 import type { GuestDataExport, GuestDeleteResponse } from '@rms/shared-types';
-import { AuditService } from '../audit/audit.service.js';
+import type { AuditService } from '../audit/audit.service.js';
 import { notFound } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
 
 const SEGMENTS = ['new', 'regular', 'lapsed', 'vip'] as const;
 type Segment = (typeof SEGMENTS)[number];

@@ -1,8 +1,8 @@
 import { and, desc, eq, guests, orders, reviews } from '@rms/db/drizzle';
 import type { Transaction } from '@rms/db/drizzle';
-import { AuditService } from '../audit/audit.service.js';
+import type { AuditService } from '../audit/audit.service.js';
 import { conflict, notFound } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
 
 const CHANNELS = ['in_app', 'google', 'yelp', 'tripadvisor'] as const;
 const STATUSES = ['new', 'replied', 'recovered', 'closed'] as const;

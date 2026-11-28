@@ -12,12 +12,13 @@ import {
   sql,
 } from '@rms/db/drizzle';
 import type { Transaction } from '@rms/db/drizzle';
-import { OutboxService } from '../events/outbox.service.js';
-import { MenuService } from '../menu/menu.service.js';
-import { OrderingService, computeTotalsFromRows } from '../ordering/ordering.service.js';
+import type { OutboxService } from '../events/outbox.service.js';
+import type { MenuService } from '../menu/menu.service.js';
+import type { OrderingService } from '../ordering/ordering.service.js';
+import { computeTotalsFromRows } from '../ordering/ordering.service.js';
 import { badRequest, conflict, notFound } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
-import { TenancyService } from '../tenancy/tenancy.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
+import type { TenancyService } from '../tenancy/tenancy.service.js';
 
 /** Guest-session scope; every field comes from the verified token (ADR-004). */
 export interface CartScope {

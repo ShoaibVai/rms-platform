@@ -30,8 +30,9 @@ speed-up if the run feels slow locally.
 assumed the repo root as CWD, which is not how `pnpm --filter` invokes it. Delegating
 root selection to Vitest (`--root ../..`) matches the sibling services.
 
-## Out of scope (not defects)
+## Follow-up applied (2026-11-28)
 
-- The 81 `@typescript-eslint/consistent-type-imports` warnings are pre-existing and
-  warning-level; `--fix` is available but that is a separate, mechanical PR.
+- The 81 `@typescript-eslint/consistent-type-imports` warnings were cleared with
+  `eslint --fix` plus `prettier --write` across 27 `services/api` files (type-only
+  imports; no runtime change). `pnpm lint` now reports **0 problems**.
 - CI already ran all three commands successfully; these were local-gate regressions.

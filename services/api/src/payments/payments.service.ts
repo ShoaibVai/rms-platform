@@ -18,13 +18,13 @@ import {
   stripeWebhookEventSchema,
   type PaymentMethod,
 } from '@rms/shared-types';
-import { AppConfig } from '../config/app-config.service.js';
-import { AuditService } from '../audit/audit.service.js';
-import { OutboxService } from '../events/outbox.service.js';
-import { OrderingService } from '../ordering/ordering.service.js';
-import { AppLogger } from '../platform/logger.service.js';
+import type { AppConfig } from '../config/app-config.service.js';
+import type { AuditService } from '../audit/audit.service.js';
+import type { OutboxService } from '../events/outbox.service.js';
+import type { OrderingService } from '../ordering/ordering.service.js';
+import type { AppLogger } from '../platform/logger.service.js';
 import { badRequest, conflict, forbidden, notConfigured, notFound } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
 import { createAdapters } from './payment-provider.js';
 import type { PaymentAdapters } from './payment-provider.js';
 import { claimWebhookEvent, markWebhookEvent, webhookErrorMessage } from './webhook-inbox.js';

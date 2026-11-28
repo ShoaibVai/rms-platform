@@ -1,7 +1,7 @@
 import { and, eq, inArray, rolePermissions, roles as rolesTable } from '@rms/db/drizzle';
-import { Redis } from 'ioredis';
+import type { Redis } from 'ioredis';
 import type { PermissionKey, RoleKey } from '@rms/shared-types';
-import { TenantService } from '../platform/tenant.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
 
 const CACHE_TTL_SECONDS = 60;
 

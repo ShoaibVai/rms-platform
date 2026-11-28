@@ -18,9 +18,9 @@ import {
   tipPoolEntries,
 } from '@rms/db/drizzle';
 import type { StaffInviteResponse } from '@rms/shared-types';
-import { AuditService } from '../audit/audit.service.js';
+import type { AuditService } from '../audit/audit.service.js';
 import { badRequest, conflict, forbidden, notFound } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
 import type { PutScheduleDto } from './dto/staffing.dto.js';
 
 interface ScheduleRow {
