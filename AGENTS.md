@@ -491,13 +491,18 @@ no modules, controllers, guards, decorators or DI container.
 `hono/container.ts` is a hand-written composition root that constructs every
 service with `new` in dependency order, starts the outbox relay and socket
 emitter, and stops them (plus Redis and the Drizzle pool) in `close()`.
-Stage 5 (PWA alignment) is complete for the migration scope: guest-web uses the
-durable cart, agent quick replies and the print ledger; the Dexie outbox remains
-the mutation transport; and `ApiClient` request/response types are derived from
-`AppType` (`packages/ui-kit/src/guest-cart.ts`, ADR-015 §3). Remaining gaps are
-outside ADR-010…015: ADR-006 IndexedDB read mirrors (menu/floor/tickets), the
-staff-app local order builder (`/s/orders`), and branch-scope hardening
-(`branch_ids[0]` in KDS).
+Stage 5 (PWA alignment) is complete. Guest-web uses the durable cart, agent quick
+replies and the print ledger; `ApiClient` request/response types (guest cart,
+agent and staff orders) derive from `AppType` (`packages/ui-kit/src/*`, ADR-015
+§3). ADR-006 read mirrors now persist the menu, floor plan, open KDS tickets and
+the durable cart in IndexedDB (`packages/ui-kit/src/read-mirror.ts`), so a cold
+offline reload renders content instead of an error, while the Dexie outbox still
+owns replay. The active branch is explicit and persisted
+(`packages/ui-kit/src/branch.ts`): `branch_ids[0]` remains only as the validated
+fallback, and staff/admin/KDS screens read `useActiveBranch`. Staff ordering stays
+on `/s/orders` by decision, not omission — the durable cart is the guest
+pre-order draft (ADR-013, "Staff ordering is deliberately not this cart"), and the
+staff client reuses one idempotency key per draft.
 
 ---
 

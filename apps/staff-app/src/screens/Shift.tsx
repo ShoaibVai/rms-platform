@@ -9,6 +9,7 @@ import {
   Skeleton,
   formatMoney,
   problemText,
+  useActiveBranch,
 } from '@rms/ui-kit';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
@@ -16,7 +17,7 @@ import { api } from '../api.js';
 import type { StaffSession } from '../auth.js';
 
 export function ShiftScreen({ session }: { session: StaffSession }): JSX.Element {
-  const branchId = session.staff.branch_ids[0];
+  const [branchId] = useActiveBranch(session.staff.branch_ids);
   const queryClient = useQueryClient();
   const [counted, setCounted] = useState('');
   const [message, setMessage] = useState<string | null>(null);
@@ -27,8 +28,10 @@ export function ShiftScreen({ session }: { session: StaffSession }): JSX.Element
     enabled: Boolean(branchId),
   });
   const timeclock = useQuery({
-    queryKey: ['timeclock-self'],
-    queryFn: () => api.get<{ entry_id: string; clock_in: string } | null>('/s/timeclock'),
+    queryKey: ['timeclock-self', branchId],
+    queryFn: () =>
+      api.get<{ entry_id: string; clock_in: string } | null>(`/s/timeclock?branch_id=${branchId}`),
+    enabled: Boolean(branchId),
   });
 
   if (shift.isPending) {
@@ -87,8 +90,10 @@ export function ShiftScreen({ session }: { session: StaffSession }): JSX.Element
           onClick={() => {
             setMessage(null);
             void api
-              .post('/s/timeclock', { action: timeclock.data ? 'out' : 'in' })
-              .then(() => queryClient.invalidateQueries({ queryKey: ['timeclock-self'] }))
+              .post(`/s/timeclock?branch_id=${branchId}`, {
+                action: timeclock.data ? 'out' : 'in',
+              })
+              .then(() => queryClient.invalidateQueries({ queryKey: ['timeclock-self', branchId] }))
               .catch((caught: unknown) => setMessage(problemText(caught)));
           }}
         >

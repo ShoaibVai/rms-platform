@@ -1,8 +1,10 @@
 import {
   Badge,
+  BranchSelect,
   Button,
   ConnectivityBanner,
   connectRealtime,
+  useActiveBranch,
   useHashRoute,
   useOnline,
   useOutboxCount,
@@ -25,6 +27,7 @@ export function App(): JSX.Element {
   const [session, setSession] = useState<StaffSession | null>(() => loadStaff());
   const [alert, setAlert] = useState<string | null>(null);
   const { path, navigate } = useHashRoute('/floor');
+  const [branchId, setBranchId] = useActiveBranch(session?.staff.branch_ids ?? []);
   const online = useOnline();
   const pending = useOutboxCount(outbox);
   const queryClient = useQueryClient();
@@ -114,6 +117,11 @@ export function App(): JSX.Element {
                 {tab.label}
               </button>
             ))}
+            <BranchSelect
+              branchIds={session.staff.branch_ids}
+              value={branchId}
+              onChange={setBranchId}
+            />
             <Badge tone={online ? 'ok' : 'danger'}>{online ? 'live' : 'offline'}</Badge>
             <Button
               variant="ghost"

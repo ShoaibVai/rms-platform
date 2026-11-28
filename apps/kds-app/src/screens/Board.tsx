@@ -11,6 +11,8 @@ import {
   isPrintJobSettled,
   printJobStatusTone,
   problemText,
+  useActiveBranch,
+  useMirroredQuery,
   useOnline,
   useOutboxFlush,
 } from '@rms/ui-kit';
@@ -33,9 +35,11 @@ export function BoardScreen({ session }: { session: StaffSession }): JSX.Element
   const [message, setMessage] = useState<string | null>(null);
   const [reprintStatus, setReprintStatus] = useState<Record<string, PrintJob['status']>>({});
   const [trackedJobs, setTrackedJobs] = useState<Record<string, string>>({});
-  const branchId = session.staff.branch_ids[0] ?? '';
+  const [branchId] = useActiveBranch(session.staff.branch_ids);
 
-  const tickets = useQuery({
+  // ADR-006 §5: the open-ticket mirror keeps the board readable after a cold
+  // offline reload; bumping still replays from the Dexie outbox.
+  const tickets = useMirroredQuery(`tickets:${station}`, {
     queryKey: ['tickets', station],
     queryFn: () =>
       api.get<KdsTicketsResponse>(

@@ -1,4 +1,5 @@
 import type { PermissionKey, RoleKey } from '@rms/shared-types';
+import { resolveActiveBranch } from '@rms/ui-kit';
 
 const KEY = 'rms.staff.session';
 
@@ -69,5 +70,5 @@ export async function refreshStaff(): Promise<StaffSession | null> {
 }
 
 export function branchIdOf(session: StaffSession): string | undefined {
-  return session.staff.branch_ids[0];
+  return resolveActiveBranch(session.staff.branch_ids) || undefined;
 }

@@ -1,6 +1,16 @@
 import type { FloorResponse, FloorTable } from '@rms/shared-types';
-import { Badge, Button, Card, ErrorState, Skeleton, problemText, useOnline } from '@rms/ui-kit';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  Badge,
+  Button,
+  Card,
+  ErrorState,
+  Skeleton,
+  problemText,
+  useActiveBranch,
+  useMirroredQuery,
+  useOnline,
+} from '@rms/ui-kit';
+import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { api, outbox } from '../api.js';
 import type { StaffSession } from '../auth.js';
@@ -13,13 +23,14 @@ const NEXT_STATUS = [
 ] as const;
 
 export function FloorScreen({ session }: { session: StaffSession }): JSX.Element {
-  const branchId = session.staff.branch_ids[0];
+  const [branchId] = useActiveBranch(session.staff.branch_ids);
   const queryClient = useQueryClient();
   const online = useOnline();
   const [selected, setSelected] = useState<FloorTable | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
-  const floor = useQuery({
+  // ADR-006: the last floor plan survives an offline cold reload.
+  const floor = useMirroredQuery(`floor:${branchId}`, {
     queryKey: ['floor', branchId],
     queryFn: () => api.get<FloorResponse>(`/s/floor?branch_id=${branchId}`),
     enabled: Boolean(branchId),

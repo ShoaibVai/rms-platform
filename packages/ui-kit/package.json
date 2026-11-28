@@ -19,10 +19,12 @@
     "socket.io-client": "^4.8.4"
   },
   "peerDependencies": {
+    "@tanstack/react-query": "^5.62.11",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@tanstack/react-query": "^5.62.11",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
     "fake-indexeddb": "^6.0.1",

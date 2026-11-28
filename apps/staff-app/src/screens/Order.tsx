@@ -1,10 +1,4 @@
-import type {
-  FloorResponse,
-  FloorTable,
-  MenuItem,
-  MenuResponse,
-  StaffCreateOrderResponse,
-} from '@rms/shared-types';
+import type { FloorResponse, FloorTable, MenuItem, MenuResponse } from '@rms/shared-types';
 import {
   Badge,
   Button,
@@ -14,11 +8,15 @@ import {
   Field,
   Skeleton,
   addMoney,
+  createStaffOrderClient,
   formatMoney,
   multiplyMoney,
   pickI18n,
   problemText,
+  useActiveBranch,
+  useMirroredQuery,
   useOnline,
+  type StaffCreateOrderBody,
 } from '@rms/ui-kit';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useMemo, useState } from 'react';
@@ -69,6 +67,7 @@ interface DraftLine {
 
 const ALLERGIES = ['peanuts', 'tree nuts', 'dairy', 'gluten', 'shellfish', 'egg'];
 const LOCALE = 'en' as const;
+const staffOrders = createStaffOrderClient(api);
 
 function lineTotal(line: DraftLine): string {
   const withModifiers = addMoney(
@@ -86,7 +85,7 @@ function signatureOf(line: DraftLine): string {
 }
 
 export function OrderScreen({ session }: { session: StaffSession }): JSX.Element {
-  const branchId = session.staff.branch_ids[0];
+  const [branchId] = useActiveBranch(session.staff.branch_ids);
   const online = useOnline();
   const queryClient = useQueryClient();
 
@@ -97,13 +96,15 @@ export function OrderScreen({ session }: { session: StaffSession }): JSX.Element
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [placed, setPlaced] = useState<{ order_no: string; total: string } | null>(null);
+  /** Reused across retries so a network blip cannot create a duplicate order. */
+  const [sendKey, setSendKey] = useState<string | null>(null);
 
-  const floor = useQuery({
+  const floor = useMirroredQuery(`floor:${branchId}`, {
     queryKey: ['floor', branchId],
     queryFn: () => api.get<FloorResponse>(`/s/floor?branch_id=${branchId}`),
     enabled: Boolean(branchId) && !table,
   });
-  const menu = useQuery({
+  const menu = useMirroredQuery(`staff-menu:${branchId}`, {
     queryKey: ['staff-menu', branchId],
     queryFn: () => api.get<MenuResponse>(`/a/branches/${branchId}/menu`),
     enabled: Boolean(branchId),
@@ -114,6 +115,7 @@ export function OrderScreen({ session }: { session: StaffSession }): JSX.Element
   const count = lines.reduce((sum, line) => sum + line.qty, 0);
 
   const addLine = (line: DraftLine): void => {
+    setSendKey(null);
     setLines((current) => {
       const signature = signatureOf(line);
       const index = current.findIndex((entry) => signatureOf(entry) === signature);
@@ -126,6 +128,7 @@ export function OrderScreen({ session }: { session: StaffSession }): JSX.Element
   };
 
   const setQty = (index: number, qty: number): void => {
+    setSendKey(null);
     setLines((current) =>
       qty <= 0
         ? current.filter((_, position) => position !== index)
@@ -138,6 +141,7 @@ export function OrderScreen({ session }: { session: StaffSession }): JSX.Element
     setAllergies([]);
     setMessage(null);
     setPlaced(null);
+    setSendKey(null);
     setTable(null);
   };
 
@@ -150,9 +154,9 @@ export function OrderScreen({ session }: { session: StaffSession }): JSX.Element
     setBusy(true);
     setMessage(null);
 
-    const body = {
+    const body: StaffCreateOrderBody = {
       table_id: table.id,
-      channel: 'waiter' as const,
+      channel: 'waiter',
       items: lines.map((line) => ({
         menu_item_id: line.menuItemId,
         qty: line.qty,
@@ -162,6 +166,11 @@ export function OrderScreen({ session }: { session: StaffSession }): JSX.Element
       allergy_flags: allergies,
     };
 
+    // One key per draft: a retry after a timeout replays the same order instead
+    // of creating a second one. Editing the draft clears it.
+    const idempotencyKey = sendKey ?? crypto.randomUUID();
+    if (!sendKey) setSendKey(idempotencyKey);
+
     try {
       if (!online) {
         // ADR-006: queue the create; App enqueues the fire once the server accepts it.
@@ -170,21 +179,25 @@ export function OrderScreen({ session }: { session: StaffSession }): JSX.Element
           path: '/s/orders',
           body,
           label: `Order · table ${table.label}`,
+          key: idempotencyKey,
         });
         setPlaced({ order_no: 'queued', total });
         setLines([]);
+        setSendKey(null);
         setMessage('Offline - the order will be sent and fired when the connection returns.');
         return;
       }
 
-      const created = await api.post<StaffCreateOrderResponse>('/s/orders', body);
-      await api.post(`/s/orders/${created.order.id}/fire`);
+      const created = await staffOrders.create(body, idempotencyKey);
+      await staffOrders.fire(created.order.id, idempotencyKey);
       setPlaced({ order_no: created.order.order_no, total: created.order.total });
       setLines([]);
       setAllergies([]);
+      setSendKey(null);
       await queryClient.invalidateQueries({ queryKey: ['floor', branchId] });
       await queryClient.invalidateQueries({ queryKey: ['tickets'] });
     } catch (caught) {
+      // Keep `sendKey`: the next tap is a retry of this same submission.
       setMessage(problemText(caught));
     } finally {
       setBusy(false);
@@ -250,7 +263,10 @@ export function OrderScreen({ session }: { session: StaffSession }): JSX.Element
             total={total}
             count={count}
             allergies={allergies}
-            onAllergies={setAllergies}
+            onAllergies={(next) => {
+              setSendKey(null);
+              setAllergies(next);
+            }}
             onQty={setQty}
             onSend={() => void send()}
             busy={busy}

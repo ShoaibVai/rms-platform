@@ -21,6 +21,32 @@ test('guest order survives an offline window and syncs on reconnect', async ({ p
   await expect(page.getByTestId('order-no')).toContainText('-');
 });
 
+test('guest menu survives an offline cold reload (ADR-006 read mirror)', async ({
+  page,
+  context,
+}) => {
+  await openGuestTable(page, 'qr-branch-1-t06');
+  await expect(page.getByRole('heading', { name: 'Menu' })).toBeVisible();
+
+  // Let the service worker take control, then reload once online so the shell
+  // is precached before the network is cut.
+  await page.reload();
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker?.controller));
+  await expect(page.getByRole('heading', { name: 'Menu' })).toBeVisible();
+  const dish = page.locator('.dish').first();
+  await expect(dish).toBeVisible();
+
+  await context.setOffline(true);
+  await page.reload();
+
+  // Shell from Workbox, menu from the IndexedDB mirror — no error state.
+  await expect(page.getByRole('heading', { name: 'Menu' })).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('.dish').first()).toBeVisible();
+  await expect(page.getByText(/We could not load the menu/)).toHaveCount(0);
+
+  await context.setOffline(false);
+});
+
 test('kitchen bump queues offline and replays idempotently', async ({ page, context }) => {
   await login(page, APP.kds, 'chef@demo.rms');
   await expect(page.getByRole('heading', { name: 'Kitchen' })).toBeVisible();

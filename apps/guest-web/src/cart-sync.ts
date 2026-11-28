@@ -4,10 +4,11 @@ import {
   createGuestCartClient,
   enqueueGuestCartWrite,
   isStaleCart,
+  useMirroredQuery,
   useOnline,
   type GuestCartWrite,
 } from '@rms/ui-kit';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { api, outbox } from './api.js';
 import { applyCartOverlay, useCartOverlay, type PendingAdd } from './cart.js';
 
@@ -28,7 +29,8 @@ export function cartQueryKey(branchId: string): readonly [string, string] {
 }
 
 export function useGuestCart(branchId: string) {
-  const query = useQuery({
+  // ADR-006: the durable cart also survives an offline cold reload.
+  const query = useMirroredQuery(`cart:${branchId}`, {
     queryKey: cartQueryKey(branchId),
     queryFn: () => cartClient.read(),
     staleTime: 10_000,

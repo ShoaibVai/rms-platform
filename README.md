@@ -11,7 +11,10 @@ Engineered architecture for the platform specified in **RMS Feature & UI Specifi
 > Postgres-authoritative, and the guest cart/agent clients derive their types from
 > `AppType` (ADR-015). `/i/cart/checkout` is version-guarded through `CartService`,
 > and the `voice-gateway-cart` consumer pushes `cart.updated` deltas into open voice
-> sessions.
+> sessions. Stage 5 (PWA alignment) is complete: IndexedDB read mirrors keep the
+> menu, floor, open tickets and cart readable across an offline cold reload, and
+> the active branch is an explicit, persisted, scope-validated choice rather than
+> `branch_ids[0]`.
 >
 > The four PWAs live in `apps/*`; the shared component/protocol layer in
 > `packages/ui-kit`. Admin covers dashboard, menu/QR, inventory, recipes,

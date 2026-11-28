@@ -1,3 +1,4 @@
+import { resolveActiveBranch, setActiveBranch } from '@rms/ui-kit';
 import { createContext, useContext, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { AdminSession } from './auth.js';
@@ -24,7 +25,7 @@ export function AdminProvider({
   onLogout: () => void;
   children: ReactNode;
 }): JSX.Element {
-  const [branchId, setBranchId] = useState(() => session.staff.branch_ids[0] ?? '');
+  const [branchId, setBranchId] = useState(() => resolveActiveBranch(session.staff.branch_ids));
 
   const value = useMemo<AdminState>(
     () => ({
@@ -36,6 +37,7 @@ export function AdminProvider({
         if (switched) {
           onSession(switched);
           setBranchId(next);
+          setActiveBranch(next);
         }
       },
       logout: () => {

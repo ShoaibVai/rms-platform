@@ -100,6 +100,10 @@ POST /s/orders
 { "table_id": "uuid-tbl", "channel": "waiter",
   "items": [ { "menu_item_id": "uuid", "qty": 1, "modifier_ids": [] } ] }
 ```
+
+Staff ordering is **not** the guest durable cart (ADR-013): it is server-authoritative
+and fires immediately. The client reuses one `Idempotency-Key` per draft, so a retry
+after a timeout replays the same order instead of creating a second one.
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/a/branches/{id}/menu` | Staff order screen reads the effective branch menu (`orders.create`). |
@@ -126,7 +130,7 @@ POST /s/orders
 | POST | `/s/orders/{id}/cash-collected` | Staff confirms cash received `{ amount }`; settles the order when fully paid. |
 | GET | `/s/payments/pending` | QR claims awaiting verification (ADR-009, A.2). |
 | POST | `/s/payments/{paymentId}/decide` | `{ decision: "confirm" \| "reject", amount?, note? }` → capture or reject the claim. |
-| GET/POST | `/s/timeclock` | Staff self-service clock in/out (MGT-06). |
+| GET/POST | `/s/timeclock?branch_id=` | Staff self-service clock in/out (MGT-06); `branch_id` selects the active branch and must be inside the token scope. |
 
 ## 3. Admin endpoints (`/a`, JWT ≥ manager; `owner`-only routes marked)
 

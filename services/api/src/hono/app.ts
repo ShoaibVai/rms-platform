@@ -682,8 +682,7 @@ export function createHonoApp(container: HonoContainer) {
         async (c) => {
           const actor = staffActor();
           const body = c.req.valid('json');
-          const branchId = actor.branchIds[0];
-          if (!branchId) throw badRequest('No branch in token scope');
+          const branchId = branchFor(actor, c.req.query('branch_id'));
           return c.json(
             await container.staffing.clock({
               orgId: actor.orgId,
@@ -697,8 +696,7 @@ export function createHonoApp(container: HonoContainer) {
       )
       .get('/s/timeclock', requirePermission(container, 'orders.create'), async (c) => {
         const actor = staffActor();
-        const branchId = actor.branchIds[0];
-        if (!branchId) throw badRequest('No branch in token scope');
+        const branchId = branchFor(actor, c.req.query('branch_id'));
         return c.json(await container.staffing.current(actor.orgId, branchId, actor.staffId), 200);
       })
       .post(

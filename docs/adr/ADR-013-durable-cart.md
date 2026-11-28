@@ -33,3 +33,18 @@ import or an accepted drain during cutover.
 **Rejected**: keeping Redis authoritative (fails TEC-08); per-session DB rows
 without an event (other devices and the agent stay stale); storing cart state in
 the LLM (violates ADR-005 and the no-hallucinated-state rule).
+
+## Staff ordering is deliberately not this cart
+
+The durable cart is keyed by `cart_drafts.guest_session_id` (NOT NULL, unique) and
+models a **guest pre-order draft**. Staff order taking is a different flow: a staff
+actor, an assigned table, server-authoritative pricing and an immediate fire. It
+stays on `POST /s/orders` + `POST /s/orders/{id}/fire` (offline replay through the
+Dexie outbox, one idempotency key per draft). Adding a second cart scope to
+`cart_drafts` would duplicate state and blur the guest/staff actor boundary for no
+product gain.
+
+Consequences: staff and guest orders converge on the same `orders` table and the
+same outbox events, but only the guest pre-order draft is mutable server-side. The
+staff request/response types still derive from `AppType` (ADR-015), so the wire
+contract stays checked.

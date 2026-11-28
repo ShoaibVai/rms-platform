@@ -9,6 +9,7 @@ import {
   pickI18n,
   problemText,
   t,
+  useMirroredQuery,
 } from '@rms/ui-kit';
 import { useQuery } from '@tanstack/react-query';
 import { useMemo, useState } from 'react';
@@ -31,7 +32,8 @@ export function MenuScreen({
   onVoice: () => void;
   cartCount: number;
 }): JSX.Element {
-  const menu = useQuery({
+  // ADR-006 §1: the effective menu is mirrored so an offline reload still shows it.
+  const menu = useMirroredQuery(`menu:${session.branch.id}`, {
     queryKey: ['menu', session.branch.id],
     queryFn: () => api.get<MenuResponse>('/g/menu'),
     staleTime: 60_000,
@@ -59,13 +61,15 @@ export function MenuScreen({
     );
   }
 
-  const categories = [...menu.data.categories].sort((a, b) => a.sort - b.sort);
+  // Capture after the guard: narrowing is lost inside the category callback.
+  const menuData = menu.data;
+  const categories = [...menuData.categories].sort((a, b) => a.sort - b.sort);
 
   return (
     <div className="guest-shell space-y-6 pt-5">
       <div className="flex items-baseline justify-between gap-3">
         <h1 className="rms-display m-0 text-3xl">Menu</h1>
-        <Badge tone="ok">v{menu.data.menu_version}</Badge>
+        <Badge tone="ok">v{menuData.menu_version}</Badge>
       </div>
 
       {info.data?.persona_name ? (
@@ -107,7 +111,7 @@ export function MenuScreen({
 
       <div id="menu-start" className="space-y-6">
         {categories.map((category) => {
-          const items = menu.data.items.filter((item) => item.category_id === category.id);
+          const items = menuData.items.filter((item) => item.category_id === category.id);
           if (items.length === 0) return null;
           return (
             <section key={category.id} className="space-y-3">
@@ -139,7 +143,7 @@ export function MenuScreen({
         </div>
       ) : null}
 
-      <WhileYouWait info={info.data} items={menu.data.items} />
+      <WhileYouWait info={info.data} items={menuData.items} />
     </div>
   );
 }
