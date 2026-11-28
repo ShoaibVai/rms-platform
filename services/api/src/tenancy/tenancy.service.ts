@@ -180,14 +180,16 @@ export class TenancyService {
 
   /**
    * MGT-16 / UI-31: printable QR sheet. Each table's QR encodes the guest URL
-   * `{publicBaseUrl}/{branchCode}/{qrToken}`. Rendered as an SVG data URL so the admin
-   * can download/print without extra infrastructure.
+   * `{guestBaseUrl}?table={qrToken}` — the same `?table=` bootstrap the guest PWA
+   * reads (SCR-01) — rendered as an SVG data URL so the admin can download/print
+   * without extra infrastructure. `guestBaseUrl` comes from the request origin
+   * (`hono/public-url.ts`), so the sheet works on whatever domain is hosted.
    */
   async qrSheet(input: {
     orgId: string;
     branchId: string;
     format: 'pdf' | 'png' | 'svg';
-    publicBaseUrl: string;
+    guestBaseUrl: string;
   }): Promise<Record<string, unknown>> {
     const { branch, tables } = await this.tenant.drizzleTransactionFor(
       { orgId: input.orgId, branchIds: [input.branchId] },
@@ -207,10 +209,10 @@ export class TenancyService {
       },
     );
 
-    const base = input.publicBaseUrl.replace(/\/+$/, '');
+    const base = input.guestBaseUrl.replace(/\/+$/, '');
     const entries = await Promise.all(
       tables.map(async (table) => {
-        const url = `${base}/${encodeURIComponent(branch.code)}/${encodeURIComponent(table.qrToken)}`;
+        const url = `${base}/?table=${encodeURIComponent(table.qrToken)}`;
         const svg = await QRCode.toString(url, { type: 'svg', margin: 1, width: 256 });
         return { table, url, svg };
       }),

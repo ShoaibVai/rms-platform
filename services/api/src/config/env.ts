@@ -35,7 +35,15 @@ export const envSchema = z.object({
   SOCKET_CONSUMER_GROUP: z.string().default('api-sockets'),
   CORS_ORIGINS: z.string().default('http://localhost:5173'),
   SUPPORT_URL: z.string().url().default('https://rms.example/support'),
-  PUBLIC_BASE_URL: z.string().url().default('https://rms.local'),
+  /**
+   * MGT-16 / UI-31: optional pin for the public guest origin. Leave it unset
+   * (the default) and QR sheets derive the origin from the request, so the
+   * printed link always matches the hosted domain. Empty means unset.
+   */
+  PUBLIC_BASE_URL: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+    z.string().url().optional(),
+  ),
   STRIPE_WEBHOOK_SECRET: z.string().optional(),
   RAZORPAY_WEBHOOK_SECRET: z.string().optional(),
 });

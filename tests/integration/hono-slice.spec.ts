@@ -276,11 +276,15 @@ describe.skipIf(!enabled)('Hono guest read slice', () => {
     });
     expect(branchMenu.status).toBe(200);
 
-    const qrSheet = await api<{ url: string }>(`/a/branches/${branchId}/qr-sheet?format=svg`, {
-      token: managerToken,
-    });
+    const qrSheet = await api<{ url: string; tables: Array<{ qr_url: string }> }>(
+      `/a/branches/${branchId}/qr-sheet?format=svg`,
+      { token: managerToken },
+    );
     expect(qrSheet.status).toBe(200);
     expect(qrSheet.body.url).toMatch(/^data:image\/svg\+xml/);
+    // MGT-16 / UI-31: the QR must open the guest PWA on the requested origin,
+    // not a hardcoded `rms.local` host.
+    expect(qrSheet.body.tables[0]?.qr_url).toMatch(/^https?:\/\/[^/]+\/guest\/\?table=/);
 
     const settings = await api<{ settings: unknown[] }>('/a/settings', {
       token: managerToken,

@@ -13,6 +13,9 @@ Key contract references: `docs/contracts/01-rest-api.md` §1, `02-realtime-chann
 ## Implemented (Phase 4 + feature completion)
 
 - QR bootstrap `?table=<qr_token>` → menu → item/modifiers → cart → order → live status
+- The landing route (`/guest/` with no session) is the hero: table-code entry with the
+  "scan → order → relax" steps; the printed QR (`/a/branches/{id}/qr-sheet`) encodes the
+  hosted origin, not a build-time constant
 - **Voice waiter (`/guest/#/voice`)**: persona greeting, push-to-talk PCM capture, transcript, live cart, menu highlighting, quick replies, allergy chips, text fallback, handoff and live 86
 - **Merchant QR payment (ADR-009)**: restaurant uploads its own bKash/Nagad/bank QR in Admin → Payments; guest scans, optionally splits the bill and adds a tip, then claims; a waiter confirms and the order closes
 - Receipt view + one-tap star review after payment (CUS-05)
