@@ -10,10 +10,10 @@ import {
 } from '@rms/db/drizzle';
 import type { PermissionKey, RoleKey } from '@rms/shared-types';
 import { unauthorized } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
-import { RolesService } from './roles.service.js';
-import { SessionLookupService } from './session-lookup.service.js';
-import { TokenService } from './token.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
+import type { RolesService } from './roles.service.js';
+import type { SessionLookupService } from './session-lookup.service.js';
+import type { TokenService } from './token.service.js';
 
 export interface StaffSession {
   staff: {

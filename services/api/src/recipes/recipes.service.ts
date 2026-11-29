@@ -11,9 +11,9 @@ import {
   recipes,
 } from '@rms/db/drizzle';
 import type { Transaction } from '@rms/db/drizzle';
-import { AuditService } from '../audit/audit.service.js';
+import type { AuditService } from '../audit/audit.service.js';
 import { badRequest, notFound } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
 import type { PutRecipeDto } from './dto/recipe.dto.js';
 
 interface RecipeLine {

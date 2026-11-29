@@ -1,5 +1,5 @@
 import pino from 'pino';
-import { AppConfig } from '../config/app-config.service.js';
+import type { AppConfig } from '../config/app-config.service.js';
 import { currentRequestContext } from './request-context.js';
 
 /**

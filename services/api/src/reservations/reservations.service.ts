@@ -1,9 +1,9 @@
 import { and, asc, eq, gte, guests, lt, reservations, restaurantTables } from '@rms/db/drizzle';
 import type { Transaction } from '@rms/db/drizzle';
-import { AuditService } from '../audit/audit.service.js';
-import { OutboxService } from '../events/outbox.service.js';
+import type { AuditService } from '../audit/audit.service.js';
+import type { OutboxService } from '../events/outbox.service.js';
 import { badRequest, conflict, notFound } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
 import type { CreateReservationDto, UpdateReservationDto } from './dto/reservation.dto.js';
 
 const STATUSES = ['pending', 'confirmed', 'seated', 'no_show', 'cancelled'] as const;

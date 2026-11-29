@@ -3,9 +3,9 @@ import { guestSessions } from '@rms/db/drizzle';
 import { localeSchema } from '@rms/shared-types';
 import type { GuestSessionResponse } from '@rms/shared-types';
 import { notFound } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
-import { SessionLookupService } from '../auth/session-lookup.service.js';
-import { TokenService } from '../auth/token.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
+import type { SessionLookupService } from '../auth/session-lookup.service.js';
+import type { TokenService } from '../auth/token.service.js';
 
 /**
  * QR bootstrap (CUS-01): a printed per-table code mints a table-scoped guest session.

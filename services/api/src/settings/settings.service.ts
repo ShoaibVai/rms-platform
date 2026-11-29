@@ -12,9 +12,9 @@ import {
 } from '@rms/db/drizzle';
 import { DEFAULT_ROLE_PERMISSIONS, PERMISSION_KEYS } from '@rms/shared-types';
 import type { PermissionKey } from '@rms/shared-types';
-import { AuditService } from '../audit/audit.service.js';
+import type { AuditService } from '../audit/audit.service.js';
 import { badRequest, notFound } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
 
 interface RoleMatrixRow {
   id: string;

@@ -138,7 +138,7 @@ after a timeout replays the same order instead of creating a second one.
 |---|---|
 | Branches (MGT-10) | `GET/POST /a/branches`, `PATCH /a/branches/{id}` (incl. `voice_config`, persona), `GET /a/branches/{id}/switch` (re-scoped token, UI-35) |
 | Menu (MGT-16) | `POST /a/menu/items`, `PATCH /a/menu/items/{id}`, `PUT /a/branches/{id}/overrides/{itemId}` (price/86/availability count), `POST /a/menu/publish` (bumps `menu_version`) |
-| QR builder (MGT-16, UI-31) | `GET /a/branches/{id}/qr-sheet?format=pdf` - per-table QR print sheet |
+| QR builder (MGT-16, UI-31) | `GET /a/branches/{id}/qr-sheet?format=pdf` - per-table QR print sheet. Each `qr_url` is `{origin}/guest/?table={qrToken}` where `{origin}` is resolved per request (`X-Forwarded-Host`/`X-Forwarded-Proto` → caller `Origin`/`Referer` → request origin), so printed codes follow the hosted domain. `PUBLIC_BASE_URL` is an optional explicit pin for split-domain deployments. |
 | Payment QR (CUS-04, ADR-009) | `GET/PUT /a/branches/{id}/payment-methods` - merchant-owned bKash/Nagad/bank QR images |
 | Floor plan (MGT-04) | `PUT /a/branches/{id}/floor` — zones + table geometry in one transaction |
 | Inventory (MGT-02) | `GET /a/inventory?low=true`, `POST /a/inventory/adjust` (permission `inventory.adjust`), `POST /a/inventory/waste` |

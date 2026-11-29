@@ -1,9 +1,9 @@
 import { asc, inArray, isNull } from '@rms/db/drizzle';
 import { outboxEvents } from '@rms/db/drizzle';
 import type { DatabaseClient } from '@rms/db/drizzle';
-import { Redis } from 'ioredis';
-import { AppConfig } from '../config/app-config.service.js';
-import { AppLogger } from '../platform/logger.service.js';
+import type { Redis } from 'ioredis';
+import type { AppConfig } from '../config/app-config.service.js';
+import type { AppLogger } from '../platform/logger.service.js';
 
 export const EVENTS_STREAM = 'rms:events';
 export const EVENTS_DLQ = 'rms:events:dlq';

@@ -16,6 +16,7 @@ import type { HonoContainer } from './container.js';
 import { requestContext } from './context.js';
 import { idempotency } from './idempotency.js';
 import { notFoundHandler, problemHandler } from './problems.js';
+import { guestAppBaseUrl, resolvePublicBaseUrl } from './public-url.js';
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const moneyPattern = /^-?\d+\.\d{2}$/;
@@ -1091,12 +1092,16 @@ export function createHonoApp(container: HonoContainer) {
         if (!actor.branchIds.includes(branchId))
           throw forbidden('Branch is outside your token scope');
         const format = qrSheetQuerySchema.parse({ format: c.req.query('format') ?? 'pdf' }).format;
+        // MGT-16 / UI-31: encode the hosted domain, not a build-time constant.
+        const guestBaseUrl = guestAppBaseUrl(
+          resolvePublicBaseUrl(c, container.config.env.PUBLIC_BASE_URL),
+        );
         return c.json(
           await container.tenancy.qrSheet({
             orgId: actor.orgId,
             branchId,
             format,
-            publicBaseUrl: container.config.env.PUBLIC_BASE_URL,
+            guestBaseUrl,
           }),
           200,
         );

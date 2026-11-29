@@ -19,11 +19,11 @@ import {
 import type { Transaction } from '@rms/db/drizzle';
 import { PREP_STATIONS, i18nTextSchema } from '@rms/shared-types';
 import type { MenuItem, PrepStation, VoiceMenuContextItem } from '@rms/shared-types';
-import { AppLogger } from '../platform/logger.service.js';
+import type { AppLogger } from '../platform/logger.service.js';
 import { badRequest, forbidden, notFound, soldOut } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
-import { AuditService } from '../audit/audit.service.js';
-import { OutboxService } from '../events/outbox.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
+import type { AuditService } from '../audit/audit.service.js';
+import type { OutboxService } from '../events/outbox.service.js';
 import type { BranchOverrideDto, MenuItemCreateDto, MenuItemUpdateDto } from './dto/menu.dto.js';
 
 function stationOf(value: string): PrepStation {

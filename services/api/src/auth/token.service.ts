@@ -9,7 +9,7 @@ import {
   timingSafeEqual,
   verify as cryptoVerify,
 } from 'node:crypto';
-import { AppConfig } from '../config/app-config.service.js';
+import type { AppConfig } from '../config/app-config.service.js';
 import { unauthorized } from '../platform/problems.js';
 import type { GuestTokenPayload, RefreshTokenPayload, StaffTokenPayload } from './auth.types.js';
 

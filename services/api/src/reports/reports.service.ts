@@ -14,7 +14,7 @@ import {
   voiceSessions,
 } from '@rms/db/drizzle';
 import { badRequest } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
 
 type GroupBy = 'item' | 'hour' | 'station';
 

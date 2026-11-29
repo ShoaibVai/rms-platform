@@ -7,10 +7,10 @@ import type {
 } from '@rms/shared-types';
 import { desc, eq, printJobs } from '@rms/db/drizzle';
 import { notFound } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
-import { AuditService } from '../audit/audit.service.js';
-import { OutboxService } from '../events/outbox.service.js';
-import { OrderingService } from '../ordering/ordering.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
+import type { AuditService } from '../audit/audit.service.js';
+import type { OutboxService } from '../events/outbox.service.js';
+import type { OrderingService } from '../ordering/ordering.service.js';
 
 /**
  * KDS bounded context (OPS-02/03, SCR-08/09). Reads tickets and mutates line state

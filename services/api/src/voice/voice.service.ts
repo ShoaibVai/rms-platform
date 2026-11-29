@@ -35,12 +35,12 @@ import {
   voiceTurns,
 } from '@rms/db/drizzle';
 import type { DatabaseClient, Transaction } from '@rms/db/drizzle';
-import { AuditService } from '../audit/audit.service.js';
-import { TokenService } from '../auth/token.service.js';
-import { OutboxService } from '../events/outbox.service.js';
-import { MenuService } from '../menu/menu.service.js';
+import type { AuditService } from '../audit/audit.service.js';
+import type { TokenService } from '../auth/token.service.js';
+import type { OutboxService } from '../events/outbox.service.js';
+import type { MenuService } from '../menu/menu.service.js';
 import { badRequest, conflict, forbidden, notFound, unauthorized } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
 
 const voiceConfigSchema = z
   .object({

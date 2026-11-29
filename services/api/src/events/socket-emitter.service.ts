@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { Redis } from 'ioredis';
+import type { Redis } from 'ioredis';
 import { isEventType } from '@rms/shared-types';
 import type { RealtimeEnvelope } from '@rms/shared-types';
-import { AppConfig } from '../config/app-config.service.js';
-import { AppLogger } from '../platform/logger.service.js';
+import type { AppConfig } from '../config/app-config.service.js';
+import type { AppLogger } from '../platform/logger.service.js';
 import { EVENTS_DLQ, EVENTS_STREAM } from './outbox-relay.service.js';
-import { RealtimeDispatcher } from './realtime.dispatcher.js';
+import type { RealtimeDispatcher } from './realtime.dispatcher.js';
 
 /**
  * Redis Stream → Socket.IO bridge (ADR-003/ADR-002).

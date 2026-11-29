@@ -1,11 +1,11 @@
-import { Redis } from 'ioredis';
+import type { Redis } from 'ioredis';
 import { sql } from '@rms/db/drizzle';
 import { z } from 'zod';
-import { CartService } from '../cart/cart.service.js';
+import type { CartService } from '../cart/cart.service.js';
 import type { CartCheckoutResult, CartScope } from '../cart/cart.service.js';
-import { OrderingService } from '../ordering/ordering.service.js';
-import { MenuService } from '../menu/menu.service.js';
-import { TenantService } from '../platform/tenant.service.js';
+import type { OrderingService } from '../ordering/ordering.service.js';
+import type { MenuService } from '../menu/menu.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
 import { notFound } from '../platform/problems.js';
 import type {
   CartAddItemDto,

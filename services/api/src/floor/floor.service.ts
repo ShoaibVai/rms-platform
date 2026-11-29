@@ -17,12 +17,12 @@ import {
   sql,
 } from '@rms/db/drizzle';
 import type { Transaction } from '@rms/db/drizzle';
-import { TABLE_STATUSES } from '@rms/shared-types';
+import type { TABLE_STATUSES } from '@rms/shared-types';
 import type { FloorResponse as FloorResponseType, Shift } from '@rms/shared-types';
 import { conflict, notFound } from '../platform/problems.js';
-import { TenantService } from '../platform/tenant.service.js';
-import { OutboxService } from '../events/outbox.service.js';
-import { AuditService } from '../audit/audit.service.js';
+import type { TenantService } from '../platform/tenant.service.js';
+import type { OutboxService } from '../events/outbox.service.js';
+import type { AuditService } from '../audit/audit.service.js';
 
 type TableStatus = (typeof TABLE_STATUSES)[number];
 

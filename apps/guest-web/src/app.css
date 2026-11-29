@@ -17,6 +17,109 @@ body {
   padding: 0 1rem 6rem;
 }
 
+/* SCR-01 landing hero: full-bleed warm glow over the shared design tokens. */
+.guest-landing {
+  display: flex;
+  min-height: 100dvh;
+  align-items: center;
+  background-image:
+    radial-gradient(
+      60rem 34rem at 12% -12%,
+      color-mix(in srgb, var(--rms-accent) 24%, transparent),
+      transparent 62%
+    ),
+    radial-gradient(
+      46rem 30rem at 108% -4%,
+      color-mix(in srgb, var(--rms-ok) 16%, transparent),
+      transparent 66%
+    );
+  background-repeat: no-repeat;
+}
+
+.guest-landing__inner {
+  display: flex;
+  flex-direction: column;
+  gap: 1.75rem;
+  padding-top: 2.75rem;
+  padding-bottom: calc(2.75rem + env(safe-area-inset-bottom));
+}
+
+.guest-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.guest-hero__eyebrow {
+  margin: 0;
+  font-size: 0.7rem;
+  letter-spacing: 0.32em;
+  text-transform: uppercase;
+  color: var(--rms-accent);
+}
+
+.guest-hero__title {
+  margin: 0;
+  font-size: clamp(2.4rem, 9vw, 3.6rem);
+  line-height: 1.03;
+  letter-spacing: -0.02em;
+}
+
+.guest-hero__accent {
+  color: var(--rms-accent);
+}
+
+.guest-hero__lede {
+  margin: 0;
+  max-width: 34rem;
+  font-size: 1.02rem;
+  line-height: 1.55;
+  color: var(--rms-muted);
+}
+
+.guest-hero__badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 0.15rem;
+}
+
+.guest-steps {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.guest-steps li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  border-top: 2px solid color-mix(in srgb, var(--rms-accent) 45%, var(--rms-line));
+  padding-top: 0.55rem;
+}
+
+.guest-steps__index {
+  font-family: var(--rms-mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.12em;
+  color: var(--rms-accent);
+}
+
+.guest-steps strong {
+  font-family: var(--rms-display);
+  font-size: 1.1rem;
+  font-weight: 400;
+}
+
+.guest-steps__hint {
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--rms-muted);
+}
+
 .menu-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));

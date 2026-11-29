@@ -9,7 +9,7 @@
     "start": "node dist/hono/main.js",
     "dev": "tsx watch src/hono/main.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run src"
+    "test": "vitest run --root ../.. services/api/src"
   },
   "dependencies": {
     "@hono/node-server": "2.1.11",
